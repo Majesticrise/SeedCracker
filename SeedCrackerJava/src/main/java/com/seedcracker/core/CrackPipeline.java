@@ -51,7 +51,7 @@ public final class CrackPipeline {
         Long hashed = knownHashedSeed != null ? knownHashedSeed : hashedSeedFrom(world);
         return switch (path) {
             case BEDROCK -> bedrockCount >= MIN_BEDROCK_BLOCKS
-                    ? new PathReadiness(path, true, "有 " + bedrockCount + " 个基岩观测数据")
+                    ? new PathReadiness(path, true, "有 " + bedrockCount + " 个基岩观测数据，可在“基岩破解”标签页求解")
                     : new PathReadiness(path, false, "需要至少 " + MIN_BEDROCK_BLOCKS
                             + " 个基岩观测，当前 " + bedrockCount + " 个");
             case LIFTING -> {
@@ -81,15 +81,55 @@ public final class CrackPipeline {
         };
     }
 
+    /**
+     * 兼容旧签名：无观测上下文，仅做 48 位去重 + fromHash 过滤（结构回放与全量回放为空操作），
+     * 因此世界种子集合与旧实现完全一致；委托给 M2.5 增量验证流水线。
+     */
     public static List<WorldSeedResult> recoverWorldSeeds(List<Long> structureSeeds, long hashedSeed) {
+        return new CandidateVerification(structureSeeds, hashedSeed).verify().results();
+    }
+
+    /** M2.5：带观测上下文的增量候选验证，供 GUI 上屏各阶段淘汰量。 */
+    public static CandidateVerification.VerificationReport verifyCandidates(List<Long> structureSeeds,
+                                                                            List<StructureObservation> observations,
+                                                                            Long hashedSeed,
+                                                                            String mcVersion,
+                                                                            boolean includeEstimated) {
+        return new CandidateVerification(structureSeeds, observations, hashedSeed, mcVersion, includeEstimated)
+                .verify();
+    }
+
+    /** 把 long 列表转成规范化后的 48 位结构种子列表。 */
+    public static List<StructureSeed48> toStructureSeeds(List<Long> seeds) {
+        List<StructureSeed48> out = new ArrayList<>();
+        if (seeds == null || seeds.isEmpty()) return out;
+        for (long seed : seeds) {
+            out.add(new StructureSeed48(seed));
+        }
+        return out;
+    }
+
+    /** Typed API：从结构种子与 hashed seed 恢复世界种子。 */
+    public static List<WorldSeedResult> recoverWorldSeedsTyped(List<StructureSeed48> structureSeeds, HashedSeed hashedSeed) {
         if (structureSeeds == null || structureSeeds.isEmpty()) {
             throw new IllegalArgumentException("没有结构种子候选");
         }
         List<WorldSeedResult> out = new ArrayList<>();
-        for (long structureSeed : structureSeeds) {
-            for (long worldSeed : HashedSeeds.fromHash(structureSeed, hashedSeed)) {
-                out.add(new WorldSeedResult(worldSeed, structureSeed));
+        for (StructureSeed48 structureSeed : structureSeeds) {
+            for (long worldSeed : HashedSeeds.fromHash(structureSeed.value(), hashedSeed.value())) {
+                out.add(new WorldSeedResult(worldSeed, structureSeed.value()));
             }
+        }
+        return out;
+    }
+
+    /** 把捕捉 JSON 中的 bedrock_blocks 转成基岩破解器输入。非基岩块按 OTHER 参与过滤。 */
+    public static List<BedrockSolver.Block> toBedrockBlocks(CapturedWorld world) {
+        List<BedrockSolver.Block> out = new ArrayList<>();
+        if (world == null || world.bedrockBlocks() == null) return out;
+        for (CapturedWorld.BedrockBlock block : world.bedrockBlocks()) {
+            if (block == null) continue;
+            out.add(new BedrockSolver.Block(block.x(), block.y(), block.z(), block.isBedrock()));
         }
         return out;
     }

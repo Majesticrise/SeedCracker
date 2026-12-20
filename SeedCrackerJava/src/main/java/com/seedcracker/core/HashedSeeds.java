@@ -73,6 +73,16 @@ public final class HashedSeeds {
         return worldSeed & MASK48;
     }
 
+    /** Typed API：从结构种子与 hashed seed 恢复世界种子。 */
+    public static List<WorldSeed> fromHashTyped(StructureSeed48 structureSeed48, HashedSeed hashedSeed) {
+        return SeedTypes.worldSeedsFromHash(structureSeed48, hashedSeed);
+    }
+
+    /** Typed API：世界种子转换为 hashed seed。 */
+    public static HashedSeed toHashTyped(WorldSeed worldSeed) {
+        return SeedTypes.hashedSeedOf(worldSeed);
+    }
+
     /** @deprecated no in-repo callers; kept for source compatibility. */
     @Deprecated
     static long combine(long upper16, long structureSeed48) {

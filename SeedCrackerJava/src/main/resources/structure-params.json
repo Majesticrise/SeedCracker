@@ -1,0 +1,15 @@
+{
+  "1.18+": {
+    "IGLOO": {"spacing": 32, "separation": 8, "salt": 14357618},
+    "DESERT_PYRAMID": {"spacing": 32, "separation": 8, "salt": 14357617},
+    "JUNGLE_PYRAMID": {"spacing": 32, "separation": 8, "salt": 14357619},
+    "SWAMP_HUT": {"spacing": 32, "separation": 8, "salt": 14357620},
+    "SHIPWRECK": {"spacing": 24, "separation": 4, "salt": 165745295},
+    "VILLAGE": {"spacing": 34, "separation": 8, "salt": 10387312},
+    "RUINED_PORTAL": {"spacing": 40, "separation": 15, "salt": 34222645},
+    "OCEAN_RUIN": {"spacing": 20, "separation": 8, "salt": 14357621},
+    "TRAIL_RUINS": {"spacing": 34, "separation": 8, "salt": 83469867},
+    "TRIAL_CHAMBERS": {"spacing": 34, "separation": 12, "salt": 94251327},
+    "PILLAGER_OUTPOST": {"spacing": 32, "separation": 8, "salt": 165745296}
+  }
+}

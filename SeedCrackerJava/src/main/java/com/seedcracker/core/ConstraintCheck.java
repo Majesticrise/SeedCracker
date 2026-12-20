@@ -14,6 +14,9 @@ public final class ConstraintCheck {
     private final int offsetX;
     private final int offsetZ;
     private final boolean powerOfTwoOffset;
+    private final boolean useMagic;
+    private final long magicM;
+    private final int magicShift;
 
     public ConstraintCheck(StructureData data) {
         this.kind = data.kind;
@@ -21,18 +24,121 @@ public final class ConstraintCheck {
         this.offset = data.config.offset();
         this.offsetX = data.offsetX;
         this.offsetZ = data.offsetZ;
-        this.powerOfTwoOffset = offset > 0 && (offset & (offset - 1)) == 0;
+        this.powerOfTwoOffset = isPowerOfTwo(offset);
+        long[] magic = powerOfTwoOffset || offset <= 0 ? null : unsignedMagic(offset);
+        this.useMagic = magic != null;
+        this.magicM = magic == null ? 0L : magic[0];
+        this.magicShift = magic == null ? 0 : (int) magic[1];
     }
 
-    /** 与 StructureData.canStart 相同：setSeed(baseRegionSeed + seed) 后两次 nextInt(offset)。 */
-    public boolean matches(long seed, JavaRandom scratch) {
-        scratch.setSeed(baseRegionSeed + seed);
+    private static boolean isPowerOfTwo(int value) {
+        return value > 0 && (value & (value - 1)) == 0;
+    }
+
+    /**
+     * Hacker's Delight unsigned division by invariant d (d >= 2, 31-bit): returns m and s such
+     * that floor(n / d) = mulhi(n, m) >>> s for every 32-bit unsigned n (n >= 0 here).
+     */
+    private static long[] unsignedMagic(int d) {
+        int s = 31 - Integer.numberOfLeadingZeros(d); // floor(log2(d)), d is not a power of two
+        long m = ((1L << (32 + s)) + d - 1L) / d;
+        return new long[]{m, s};
+    }
+
+    private int remainderOf(int bits) {
+        if (!useMagic) return bits % offset;
+        long q = ((bits & 0xFFFF_FFFFL) * magicM) >>> 32;
+        q >>>= magicShift;
+        return (int) (bits - q * offset);
+    }
+
+    public long baseRegionSeed() { return baseRegionSeed; }
+
+    public int offset() { return offset; }
+
+    public int offsetX() { return offsetX; }
+
+    public int offsetZ() { return offsetZ; }
+
+    public boolean powerOfTwoOffset() { return powerOfTwoOffset; }
+
+    /**
+     * 局部状态的精确检查：与 {@link StructureData#canStart(long)} 等价，但 LCG 状态放在局部变量里，
+     * 不经过 {@link JavaRandom} 字段，便于 JIT 把多个候选的状态链并行起来。
+     */
+    public boolean matches(long seed) {
+        long state = JavaRandom.scramble(baseRegionSeed + seed);
         if (powerOfTwoOffset) {
-            // Exact equivalent of Java Random.nextInt(offset) for a positive power-of-two bound.
-            int a = (int) ((offset * (long) scratch.next(31)) >> 31);
-            int b = (int) ((offset * (long) scratch.next(31)) >> 31);
-            return a == offsetX && b == offsetZ;
+            state = JavaRandom.step(state);
+            if (valueOf(state) != offsetX) return false;
+            state = JavaRandom.step(state);
+            return valueOf(state) == offsetZ;
         }
-        return scratch.nextInt(offset) == offsetX && scratch.nextInt(offset) == offsetZ;
+        while (true) {
+            state = JavaRandom.step(state);
+            int bits = (int) (state >>> 17);
+            int value = remainderOf(bits);
+            if (bits - value + (offset - 1) >= 0) {
+                if (value != offsetX) return false;
+                break;
+            }
+        }
+        while (true) {
+            state = JavaRandom.step(state);
+            int bits = (int) (state >>> 17);
+            int value = remainderOf(bits);
+            if (bits - value + (offset - 1) >= 0) {
+                return value == offsetZ;
+            }
+        }
+    }
+
+    /**
+     * 兼容包装：旧签名曾用共享的 {@link JavaRandom} 作为 scratch。现在委托 {@link #matches(long)}，
+     * 不再保证更新 scratch 的状态（调用方只应使用返回值）。
+     */
+    public boolean matches(long seed, JavaRandom scratch) {
+        return matches(seed);
+    }
+
+    /** 2 的幂 offset 的 nextInt 取值（高位乘法分支），state 必须是已步进的 LCG 状态。 */
+    private int valueOf(long state) {
+        return (int) ((offset * (state >>> 17)) >> 31);
+    }
+
+    /**
+     * 从第一次 next(31) 的状态 s1 起模拟 x 坐标检查，返回消费完 x 的末状态；x 不等于 offsetX 时返回 -1。
+     * 与 {@link SeedInversion#firstCoordinateState} 等价，但取模走 magic 乘法。
+     */
+    long firstCoordinateState(long s1) {
+        long state = s1;
+        if (powerOfTwoOffset) {
+            return valueOf(state) == offsetX ? state : -1L;
+        }
+        while (true) {
+            int bits = (int) (state >>> 17);
+            int value = remainderOf(bits);
+            if (bits - value + (offset - 1) >= 0) {
+                return value == offsetX ? state : -1L;
+            }
+            state = JavaRandom.step(state);
+        }
+    }
+
+    /** 从消费完 x 的末状态继续检查 z 坐标（精确 nextInt 语义，含拒绝带）。 */
+    public boolean matchesSecondCoordinate(long stateAfterX) {
+        long state = stateAfterX;
+        if (powerOfTwoOffset) {
+            state = JavaRandom.step(state);
+            return valueOf(state) == offsetZ;
+        }
+        while (true) {
+            state = JavaRandom.step(state);
+            int bits = (int) (state >>> 17);
+            int value = remainderOf(bits);
+            if (bits - value + (offset - 1) >= 0) {
+                return value == offsetZ;
+            }
+        }
     }
 }

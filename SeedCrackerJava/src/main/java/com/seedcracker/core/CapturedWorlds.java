@@ -19,4 +19,18 @@ public final class CapturedWorlds {
         return new CapturedWorld(source.mcVersion(), source.seeds(), source.bedrockBlocks(),
                 List.copyOf(inputs), source.pillarSeed());
     }
+
+    /** 用扫描到的基岩样本替换捕捉数据里的 bedrock_blocks（结构等其它字段保持不变）。 */
+    public static CapturedWorld withBedrock(CapturedWorld source, List<BedrockSolver.Block> blocks) {
+        if (source == null) throw new IllegalArgumentException("source 不能为空");
+        List<CapturedWorld.BedrockBlock> out = new ArrayList<>();
+        if (blocks != null) {
+            for (BedrockSolver.Block block : blocks) {
+                out.add(new CapturedWorld.BedrockBlock(block.x(), block.y(), block.z(),
+                        block.bedrock() ? "minecraft:bedrock" : "minecraft:air"));
+            }
+        }
+        return new CapturedWorld(source.mcVersion(), source.seeds(), List.copyOf(out),
+                source.structures(), source.pillarSeed());
+    }
 }

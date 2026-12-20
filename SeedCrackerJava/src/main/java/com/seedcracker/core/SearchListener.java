@@ -16,4 +16,9 @@ public interface SearchListener {
     default void onFinish(LiftingSolver.SolveReport report) {}
 
     default void onFailure(Throwable error) {}
+
+    /**
+     * 断点续搜的写入/校验告警；不中断搜索，调用方可上屏提示。
+     */
+    default void onCheckpointWarning(String warning) {}
 }

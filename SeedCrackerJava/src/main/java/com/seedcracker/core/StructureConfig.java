@@ -1,5 +1,16 @@
 package com.seedcracker.core;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.Map;
 import java.util.Set;
 
 public final class StructureConfig {
@@ -13,6 +24,11 @@ public final class StructureConfig {
     );
 
     private static final int MODERN_FIRST_MINOR = 18;
+    private static final String TABLE_RESOURCE = "/structure-params.json";
+    private static final String TABLE_RULESET = "1.18+";
+    private static final ObjectMapper TABLE_MAPPER = new ObjectMapper()
+            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    private static volatile TableHolder tableHolder;
 
     public final int spacing;
     public final int separation;
@@ -37,8 +53,91 @@ public final class StructureConfig {
         return Integer.numberOfTrailingZeros(offset);
     }
 
+    /** Odd part of a positive offset (offset / 2^v2(offset)); 0 for non-positive input. */
+    public static int oddPart(int offset) {
+        if (offset <= 0) return 0;
+        return offset >>> Integer.numberOfTrailingZeros(offset);
+    }
+
     public static StructureConfig forStructure(StructureKind kind, String mcVersion) {
         if (!isModernRuleset(mcVersion)) throw CoreException.unknownVersion(mcVersion);
+        TableHolder holder = tableHolder;
+        if (holder == null) {
+            synchronized (StructureConfig.class) {
+                holder = tableHolder;
+                if (holder == null) {
+                    holder = new TableHolder(loadTableFromResource());
+                    tableHolder = holder;
+                }
+            }
+        }
+        StructureConfig cfg = holder.table == null ? null : holder.table.get(kind.name());
+        return cfg != null ? cfg : fallback(kind);
+    }
+
+    /** Load the baked-in 1.18+ table; a missing resource is reported as null so callers can fall back. */
+    static Map<String, StructureConfig> loadTableFromResource() {
+        try (InputStream in = StructureConfig.class.getResourceAsStream(TABLE_RESOURCE)) {
+            if (in == null) return null;
+            return parseTable(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new CoreException("结构参数资源读取失败：" + TABLE_RESOURCE, e);
+        }
+    }
+
+    /** Parse and validate the table text; malformed or invalid data is a hard error. */
+    static Map<String, StructureConfig> parseTable(String json) {
+        JsonNode root;
+        try (JsonParser parser = TABLE_MAPPER.getFactory().createParser(json)) {
+            root = TABLE_MAPPER.readTree(parser);
+        } catch (IOException e) {
+            throw new CoreException("结构参数表 JSON 解析失败", e);
+        }
+        if (root == null || !root.isObject()) {
+            throw new CoreException("结构参数表根节点必须是对象：" + TABLE_RESOURCE);
+        }
+        JsonNode rules = root.get(TABLE_RULESET);
+        if (!(rules instanceof ObjectNode)) {
+            throw new CoreException("结构参数表缺少 " + TABLE_RULESET + " 规则集对象：" + TABLE_RESOURCE);
+        }
+        Map<String, StructureConfig> table = new HashMap<>();
+        Iterator<Map.Entry<String, JsonNode>> fields = rules.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> field = fields.next();
+            String name = field.getKey();
+            try {
+                StructureKind.valueOf(name);
+            } catch (IllegalArgumentException e) {
+                throw new CoreException("结构参数表包含未知结构：" + name, e);
+            }
+            if (table.containsKey(name)) {
+                throw new CoreException("结构参数表包含重复结构：" + name);
+            }
+            JsonNode value = field.getValue();
+            if (!(value instanceof ObjectNode entry)) {
+                throw new CoreException("结构参数条目必须是对象：" + name);
+            }
+            int spacing = intField(entry, "spacing", name);
+            int separation = intField(entry, "separation", name);
+            int salt = intField(entry, "salt", name);
+            if (separation <= 0 || spacing <= separation || spacing - separation <= 0) {
+                throw new CoreException("结构参数必须满足 spacing > separation > 0：" + name);
+            }
+            table.put(name, new StructureConfig(spacing, separation, salt));
+        }
+        return Map.copyOf(table);
+    }
+
+    private static int intField(JsonNode entry, String field, String kindName) {
+        JsonNode value = entry.get(field);
+        if (value == null || !value.isIntegralNumber() || !value.canConvertToInt()) {
+            throw new CoreException("结构参数 " + field + " 必须是整数：" + kindName);
+        }
+        return value.intValue();
+    }
+
+    /** Original switch kept as the fallback when the table resource is absent or has no entry. */
+    static StructureConfig fallback(StructureKind kind) {
         return switch (kind) {
             case IGLOO -> new StructureConfig(32, 8, 14357618);
             case DESERT_PYRAMID -> new StructureConfig(32, 8, 14357617);
@@ -53,6 +152,8 @@ public final class StructureConfig {
             case PILLAGER_OUTPOST -> new StructureConfig(32, 8, 165745296);
         };
     }
+
+    private record TableHolder(Map<String, StructureConfig> table) {}
 
     /**
      * 现代结构规则集判定：版本号形如 1.&lt;minor&gt;[.&lt;patch&gt;]，minor &gt;= 18。

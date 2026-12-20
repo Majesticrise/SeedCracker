@@ -98,6 +98,42 @@ class ReviewFixTests {
     }
 
     @Test
+    void duplicateConstraintsDoNotReduceSolutionQuality() {
+        String version = "1.21.4";
+        long seed = 114514191980L & ((1L << 48) - 1);
+        StructureConfig cfg = StructureConfig.forStructure(StructureKind.VILLAGE, version);
+        List<StructureObservation> base = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            JavaRandom random = new JavaRandom(0L);
+            random.setRegionSeed(seed, i, i + 7, cfg.salt);
+            base.add(new StructureObservation(StructureKind.VILLAGE,
+                    i * cfg.spacing + random.nextInt(cfg.offset()),
+                    (i + 7) * cfg.spacing + random.nextInt(cfg.offset())));
+        }
+        List<StructureObservation> duplicated = new ArrayList<>(base);
+        duplicated.addAll(base);
+
+        LiftingSolver.DetailedSolveReport plain = LiftingSolver.solveDetailed(
+                new LiftingSolver.LiftingSearchRequest(base, version, seed, new AtomicBoolean(), 1, false, 10));
+        LiftingSolver.DetailedSolveReport deduped = LiftingSolver.solveDetailed(
+                new LiftingSolver.LiftingSearchRequest(duplicated, version, seed, new AtomicBoolean(), 1, false, 10));
+        assertEquals(plain.candidates(), deduped.candidates());
+        assertEquals(plain.constraintChecks(), deduped.constraintChecks());
+        assertEquals(plain.profiles().size(), deduped.profiles().size());
+    }
+
+    @Test
+    void lowStageNeutralConstraintsAreSkipped() {
+        String version = "1.21.4";
+        StructureConfig odd = StructureConfig.forStructure(StructureKind.RUINED_PORTAL, version);
+        assertTrue(odd.offset() > 0 && (odd.offset() & 1) == 1,
+                "ruined_portal offset should be odd in this version");
+        assertEquals(0, StructureConfig.lowStageFactorBits(odd.offset()));
+        assertEquals(0, StructureConfig.lowStageFactorBits(32));
+        assertEquals(1, StructureConfig.lowStageFactorBits(26));
+    }
+
+    @Test
     void readinessUsesEffectiveBitsAndReportsLowStageLimitation() {
         CapturedWorld empty = CapturedWorld.empty("1.21.4");
         PathReadiness outpostOnly = CrackPipeline.readiness(CrackPath.LIFTING, empty,

@@ -12,6 +12,7 @@ import java.awt.*;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -30,7 +31,11 @@ public final class MainFrame extends JFrame {
     private final JTextArea jsonArea = new JTextArea();
     private final DefaultTableModel seedModel = model("有符号值", "无符号值", "来源", "类型");
     private final DefaultTableModel structureModel = model("类型", "区块 X", "区块 Z", "来源");
+    private final DefaultTableModel bedrockModel = model("X", "Y", "Z", "方块");
     private final DefaultTableModel resultModel = model("世界种子", "结构种子");
+    private JTable resultTable;
+    private final JComboBox<String> bedrockGenerationBox = new JComboBox<>(new String[]{"原版生成（Vanilla）", "Paper <1.19.2-213"});
+    private final JComboBox<String> bedrockOutputBox = new JComboBox<>(new String[]{"世界种子（WorldSeed）", "结构种子（StructureSeed）"});
     private final JTextArea statusArea = new JTextArea();
     private final JProgressBar progress = new JProgressBar();
     private final JButton cancelButton = new JButton("取消搜索");
@@ -74,8 +79,10 @@ public final class MainFrame extends JFrame {
         tabs.setToolTipTextAt(1, "加载捕捉 JSON、结构报告 JSON，查看种子条目");
         tabs.addTab("结构观测", structurePanel());
         tabs.setToolTipTextAt(2, "查看用于 lifting 的结构观测，执行求解");
+        tabs.addTab("基岩破解", bedrockPanel());
+        tabs.setToolTipTextAt(3, "扫描下界基岩样本并执行基岩破解（世界种子 / 结构种子）");
         tabs.addTab("破解结果", resultPanel());
-        tabs.setToolTipTextAt(3, "查看并保存世界种子候选");
+        tabs.setToolTipTextAt(4, "查看并保存世界种子候选");
         add(tabs, BorderLayout.CENTER);
         add(statusPanel(), BorderLayout.SOUTH);
     }
@@ -163,14 +170,46 @@ public final class MainFrame extends JFrame {
         includeEstimatedBox.setFont(FONT_UI);
         includeEstimatedBox.setForeground(COLOR_WARN);
         includeEstimatedBox.setToolTipText("代理估算坐标默认排除；勾选后参与求解有风险。");
+        checkpointBox.setFont(FONT_UI);
+        checkpointBox.setToolTipText("勾选后按观测/样本与版本自动生成断点文件，中断后可续搜；与工作窃取互斥，启用时使用固定分片。");
         bar.add(lifting);
         bar.add(includeEstimatedBox);
+        bar.add(checkpointBox);
         panel.add(titledPanel("求解控制", bar), BorderLayout.SOUTH);
+        return panel;
+    }
+
+    private JPanel bedrockPanel() {
+        JPanel panel = new JPanel(new BorderLayout(10, 10));
+        panel.setBorder(new EmptyBorder(8, 8, 8, 8));
+
+        JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        JButton scan = button("扫描下界基岩…", "读取 DIM-1/region/*.mca 的 block_states 提取基岩样本", false);
+        scan.addActionListener(e -> scanBedrock());
+        bar.add(scan);
+        bar.add(new JLabel("生成模式："));
+        bedrockGenerationBox.setFont(FONT_UI);
+        bar.add(bedrockGenerationBox);
+        panel.add(titledPanel("步骤 1：扫描基岩样本", bar), BorderLayout.NORTH);
+
+        panel.add(titledPanel("基岩观测列表（X / Y / Z / 方块类型）", scroll(table(bedrockModel))), BorderLayout.CENTER);
+
+        JPanel solveBar = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        JButton solve = button("执行基岩破解…", "分层过滤 + 交叉比较恢复种子（可能耗时数分钟）", true);
+        solve.addActionListener(e -> solveBedrock());
+        solveBar.add(solve);
+        solveBar.add(new JLabel("输出："));
+        bedrockOutputBox.setFont(FONT_UI);
+        solveBar.add(bedrockOutputBox);
+        solveBar.add(new JLabel("说明：世界种子模式直接输出 64 位世界种子；结构种子模式输出 48 位结构种子，可用捕捉 JSON 的 hashed seed 恢复世界种子。"));
+        panel.add(titledPanel("步骤 2：求解", solveBar), BorderLayout.SOUTH);
         return panel;
     }
 
     private final JCheckBox includeEstimatedBox = new JCheckBox("允许代理估算坐标参与求解（风险）", false);
     private final JCheckBox ignoreWorldFolderSeedBox = new JCheckBox("调试：忽略 level.dat 种子（直接 lifting 求解）", false);
+    private final JCheckBox checkpointBox = new JCheckBox("启用断点续搜（同问题自动复用进度）", false);
+    private List<BedrockSolver.Block> bedrockBlocks = List.of();
 
     /** 是否把世界文件夹里的种子当已知种子校验；仅用于 runRecovery 的分支判定。 */
     static boolean useWorldFolderSeedForValidation(Long worldFolderSeed, boolean ignoreDebugOption) {
@@ -180,12 +219,17 @@ public final class MainFrame extends JFrame {
     private JPanel resultPanel() {
         JPanel panel = new JPanel(new BorderLayout(10, 10));
         panel.setBorder(new EmptyBorder(8, 8, 8, 8));
-        panel.add(titledPanel("世界种子候选", scroll(table(resultModel))), BorderLayout.CENTER);
+        resultTable = table(resultModel);
+        panel.add(titledPanel("世界种子候选", scroll(resultTable)), BorderLayout.CENTER);
 
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton save = button("保存结果为 JSON", "把当前候选保存为 JSON 文件", true);
         save.addActionListener(e -> saveResults());
         bar.add(save);
+        JButton correct = button("校正结构起点…",
+                "按推算出的结构种子反算精确起点；先预览，人工确认后才写回 NBT（自动备份）", false);
+        correct.addActionListener(e -> correctStructureOrigins());
+        bar.add(correct);
         panel.add(titledPanel("结果操作", bar), BorderLayout.SOUTH);
         return panel;
     }
@@ -227,6 +271,8 @@ public final class MainFrame extends JFrame {
             captured = CapturedWorld.empty(info.mcVersion());
             worldFolderHashedSeed = info.hashedSeed();
             worldFolderWorldSeed = info.worldSeed();
+            bedrockBlocks = List.of();
+            refreshBedrock();
             worldInfoArea.setText(formatWorldInfo(info));
             refreshReadiness();
             if (info.worldSeed() == 0L) {
@@ -398,6 +444,162 @@ public final class MainFrame extends JFrame {
         activeWorker = worker;
     }
 
+    private void scanBedrock() {
+        Path folder = currentWorldFolder;
+        if (folder == null) {
+            status("请先打开世界文件夹（基岩样本从其中的 DIM-1/region 读取）。");
+            return;
+        }
+        beginSearch("正在扫描 DIM-1/region 中的下界基岩样本…");
+        SwingWorker<McaBedrockScanner.ScanResult, Void> worker = new SwingWorker<>() {
+            @Override
+            protected McaBedrockScanner.ScanResult doInBackground() {
+                try {
+                    return McaBedrockScanner.scan(folder.resolve("DIM-1"));
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+
+            @Override
+            protected void done() {
+                endSearch();
+                try {
+                    McaBedrockScanner.ScanResult result = get();
+                    if (result.blocks().isEmpty()) {
+                        status("未从 DIM-1/region 提取到基岩样本：" + String.join("；", result.notes()));
+                        return;
+                    }
+                    bedrockBlocks = result.blocks();
+                    if (captured == null) captured = CapturedWorld.empty(capturedVersion());
+                    captured = CapturedWorlds.withBedrock(captured, bedrockBlocks);
+                    refreshBedrock();
+                    refreshReadiness();
+                    StringBuilder text = new StringBuilder();
+                    text.append("基岩扫描：region 文件 ").append(result.regionFiles())
+                            .append("，读取 chunk ").append(result.chunksRead())
+                            .append("，发现基岩方块 ").append(result.bedrockFound())
+                            .append("，样本（含 OTHER）").append(result.blocks().size())
+                            .append("，耗时 ").append(result.elapsedMillis()).append(" ms。\n");
+                    if (!result.notes().isEmpty()) text.append(String.join("\n", result.notes())).append('\n');
+                    text.append("估算剩余候选（过滤能力）：约 ")
+                            .append(BedrockSolver.estimateResultAmount(bedrockBlocks)).append(" 个。\n");
+                    text.append("若样本来自真实下界，选择输出模式后点击“执行基岩破解”。\n");
+                    worldInfoArea.setText(worldInfoArea.getText() + "\n\n" + text);
+                    status("基岩扫描完成：导入 " + bedrockBlocks.size() + " 条样本。");
+                } catch (Exception e) {
+                    status("基岩扫描失败：" + rootMessage(e));
+                }
+            }
+        };
+        worker.execute();
+        activeWorker = worker;
+    }
+
+    private void refreshBedrock() {
+        bedrockModel.setRowCount(0);
+        for (BedrockSolver.Block block : bedrockBlocks) {
+            bedrockModel.addRow(new Object[]{block.x(), block.y(), block.z(),
+                    block.bedrock() ? "基岩" : "其它"});
+        }
+    }
+
+    private void solveBedrock() {
+        if (bedrockBlocks.isEmpty()) {
+            List<BedrockSolver.Block> fromJson = CrackPipeline.toBedrockBlocks(captured);
+            if (fromJson.isEmpty()) {
+                status("没有基岩样本：请先扫描下界，或在捕捉 JSON 的 bedrock_blocks 中提供样本。");
+                return;
+            }
+            bedrockBlocks = fromJson;
+            refreshBedrock();
+        }
+        BedrockSolver.Generation gen = bedrockGenerationBox.getSelectedIndex() == 1
+                ? BedrockSolver.Generation.PAPER_1_18 : BedrockSolver.Generation.NORMAL;
+        BedrockSolver.OutputMode output = bedrockOutputBox.getSelectedIndex() == 1
+                ? BedrockSolver.OutputMode.STRUCTURE_SEED : BedrockSolver.OutputMode.WORLD_SEED;
+        final int threads = 0;
+        // 基岩断点：样本+世代+输出模式相同才复用；digest 与 solver 内部一致。
+        final Path bedrockCheckpoint = checkpointBox.isSelected()
+                ? SearchCheckpoint.defaultFile(SearchCheckpoint.KIND_BEDROCK,
+                        SearchCheckpoint.bedrockDigest(bedrockBlocks, gen, output))
+                : null;
+        if (bedrockCheckpoint != null && Files.isRegularFile(bedrockCheckpoint)) {
+            status("检测到匹配的基岩断点文件，将从上次进度续搜：" + bedrockCheckpoint);
+        }
+        beginSearch("正在执行基岩破解（分层过滤 + 交叉比较，可能耗时数分钟）…");
+        final SearchSession session = new SearchSession();
+        activeSession = session;
+        session.listener(new SearchListener() {
+            @Override
+            public void onProgress(long scanned, long total) {
+                if (progressPending.compareAndSet(false, true)) {
+                    long snapshot = scanned;
+                    SwingUtilities.invokeLater(() -> {
+                        progressPending.set(false);
+                        progress.setIndeterminate(false);
+                        long bedrockTotal = 1L << 48;
+                        int bedrockPct = (int) Math.min(100, snapshot * 100L / bedrockTotal);
+                        progress.setValue(bedrockPct);
+                        progress.setString("基岩状态扫描 " + snapshot + " / " + bedrockTotal + "（" + bedrockPct + "%）");
+                    });
+                }
+            }
+        });
+        SwingWorker<BedrockSolveOutcome, Void> worker = new SwingWorker<>() {
+            @Override
+            protected BedrockSolveOutcome doInBackground() {
+                java.util.List<Long> seeds = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+                BedrockSolver.SearchRequest req = new BedrockSolver.SearchRequest(
+                        bedrockBlocks, gen, output, threads, false, 1000,
+                        session.cancelToken(), session.progressCounter(),
+                        (scanned, total) -> session.listener().onProgress(scanned, total),
+                        bedrockCheckpoint);
+                BedrockSolver.SearchReport report = BedrockSolver.search(req, seeds::add);
+                // Transform to display rows on the background thread, but do NOT touch the model.
+                List<Object[]> rows = new ArrayList<>();
+                for (long seed : seeds) {
+                    if (output == BedrockSolver.OutputMode.STRUCTURE_SEED) {
+                        Long hashed = CrackPipeline.hashedSeedFrom(captured);
+                        if (hashed == null) hashed = worldFolderHashedSeed;
+                        if (hashed != null) {
+                            for (CrackPipeline.WorldSeedResult r :
+                                    CrackPipeline.recoverWorldSeeds(List.of(seed), hashed)) {
+                                rows.add(new Object[]{Long.toString(r.worldSeed()), Long.toString(r.structureSeed())});
+                            }
+                        } else {
+                            rows.add(new Object[]{"（无 hashed seed）", Long.toString(seed)});
+                        }
+                    } else {
+                        rows.add(new Object[]{Long.toString(seed), "—"});
+                    }
+                }
+                return new BedrockSolveOutcome(report, rows);
+            }
+
+            @Override
+            protected void done() {
+                endSearch();
+                try {
+                    BedrockSolveOutcome outcome = get();
+                    resultModel.setRowCount(0);
+                    for (Object[] row : outcome.rows()) resultModel.addRow(row);
+                    BedrockSolver.SearchReport report = outcome.report();
+                    long eta = report.estimatedRemainingMillis();
+                    String etaText = eta < 0 ? "未知" : (eta / 1000) + "s";
+                    status(String.format(Locale.ROOT,
+                            "基岩破解完成：候选 %d 个，扫描状态 %d，吞吐 %.0f 状态/s，剩余约 %s，耗时 %d ms%s。",
+                            resultModel.getRowCount(), report.scannedStates(), report.throughputPerSecond(),
+                            etaText, report.elapsedMillis(), report.cancelled() ? "（已取消）" : ""));
+                } catch (Exception e) {
+                    status("基岩破解失败：" + rootMessage(e));
+                }
+            }
+        };
+        worker.execute();
+        activeWorker = worker;
+    }
+
     private static String originLabel(StructureObservation.Origin origin) {
         return switch (origin == null ? StructureObservation.Origin.UNKNOWN : origin) {
             case VANILLA_EXACT -> "vanilla 精确";
@@ -486,6 +688,8 @@ public final class MainFrame extends JFrame {
             worldFolderHashedSeed = null;
             worldFolderWorldSeed = null;
             refreshStructures();
+            bedrockBlocks = CrackPipeline.toBedrockBlocks(captured);
+            refreshBedrock();
             refreshReadiness();
             long centerCount = observations.stream()
                     .filter(o -> o.origin() == StructureObservation.Origin.PROXY_CENTER).count();
@@ -513,8 +717,11 @@ public final class MainFrame extends JFrame {
             worldFolderWorldSeed = null;
             refreshCapture();
             refreshStructures();
+            bedrockBlocks = CrackPipeline.toBedrockBlocks(captured);
+            refreshBedrock();
             refreshReadiness();
-            status("已解析捕捉数据，版本：" + captured.mcVersion());
+            status("已解析捕捉数据，版本：" + captured.mcVersion()
+                    + "，基岩样本 " + bedrockBlocks.size() + " 条。");
         } catch (Exception e) {
             status("解析失败：" + rootMessage(e));
         }
@@ -620,15 +827,29 @@ public final class MainFrame extends JFrame {
             public void onFailure(Throwable error) {
                 SwingUtilities.invokeLater(() -> status("搜索失败：" + rootMessage(error)));
             }
+
+            @Override
+            public void onCheckpointWarning(String warning) {
+                SwingUtilities.invokeLater(() -> statusArea.setText(statusArea.getText() + "\n【断点告警】" + warning));
+            }
         });
         final String version = captured.mcVersion();
+        // 断点续搜：仅在未知结构种子、需要全空间 lifting 时有意义；已知种子校验走快路径无需断点。
+        final Path liftingCheckpoint = (!finalFromWorldFolder && checkpointBox.isSelected())
+                ? SearchCheckpoint.defaultFile(SearchCheckpoint.KIND_LIFTING,
+                        SearchCheckpoint.liftingProblemDigest(observations, version, includeEstimated))
+                : null;
+        if (liftingCheckpoint != null && Files.isRegularFile(liftingCheckpoint)) {
+            status("检测到匹配的断点文件，将从上次进度续搜：" + liftingCheckpoint);
+        }
 
         SwingWorker<RecoveryOutcome, Void> worker = new SwingWorker<>() {
             @Override
             protected RecoveryOutcome doInBackground() {
                 return doRecovery(
                         finalFromWorldFolder, hasMcaObservations, finalHashed,
-                        observations, version, structureSeedOfWorld(), session, threads, includeEstimated);
+                        observations, version, structureSeedOfWorld(), session, threads, includeEstimated,
+                        liftingCheckpoint);
             }
 
             @Override
@@ -665,6 +886,9 @@ public final class MainFrame extends JFrame {
                                         report.threads()));
                     }
                     renderDiagnostics(report);
+                    if (outcome.verification() != null) {
+                        statusArea.setText(statusArea.getText() + "\n" + outcome.verification().summary());
+                    }
                 } catch (Exception e) {
                     status("恢复失败：" + rootMessage(e));
                 }
@@ -678,10 +902,10 @@ public final class MainFrame extends JFrame {
         progress.setIndeterminate(false);
         int pct = total <= 0 ? 0 : (int) Math.min(100L, scanned * 100L / total);
         progress.setValue(pct);
-        progress.setString("高位候选 " + scanned + " / " + total + "（" + pct + "%）");
+        progress.setString("候选工作项 " + scanned + " / " + total + "（" + pct + "%）");
     }
 
-    /** 分阶段诊断：低位筛选、高位并行吞吐、按约束淘汰量、约束画像。 */
+    /** 分阶段诊断：低位筛选、逆向枚举吞吐、按约束淘汰量、约束画像。 */
     private void renderDiagnostics(LiftingSolver.DetailedSolveReport report) {
         if (report == null) return;
         StringBuilder text = new StringBuilder();
@@ -691,11 +915,15 @@ public final class MainFrame extends JFrame {
         long totalHigh = report.totalHighCandidates();
         long eta = report.estimatedRemainingMillis();
         text.append(String.format(Locale.ROOT,
-                "高位并行：线程 %d，已扫 %d / %d（%d%%），吞吐 %.0f/s，%s%n",
+                "逆向枚举：线程 %d，已扫 %d / %d（%d%%），吞吐 %.0f/s，%s%n",
                 report.threads(), report.highCandidatesScanned(), totalHigh,
                 totalHigh <= 0 ? 0 : report.highCandidatesScanned() * 100 / totalHigh,
                 report.throughputPerSecond(),
                 report.stoppedEarly() ? "已提前停止" : (eta < 0 ? "剩余时间未知" : "预计剩余 " + eta + " ms")));
+        if (report.enumerationKind() != null) {
+            text.append(String.format(Locale.ROOT, "枚举基准约束：%s，每低位候选 %d 个工作项%n",
+                    report.enumerationKind().displayName(), report.workPerLowCandidate()));
+        }
         if (!report.rejectedByKind().isEmpty()) {
             text.append("约束淘汰（按槽位汇总）：");
             report.rejectedByKind().forEach((kind, count) ->
@@ -724,14 +952,18 @@ public final class MainFrame extends JFrame {
     private RecoveryOutcome doRecovery(boolean fromWorldFolder, boolean hasMcaObservations,
                                        long hashed, List<StructureObservation> observations,
                                        String version, long worldStructureSeed,
-                                       SearchSession session, int threads, boolean includeEstimated) {
+                                       SearchSession session, int threads, boolean includeEstimated,
+                                       Path checkpointFile) {
         if (!fromWorldFolder) {
             LiftingSolver.LiftingSearchRequest req = new LiftingSolver.LiftingSearchRequest(
-                    observations, version, null, null, null, threads, false, 1000, includeEstimated);
+                    observations, version, null, session.cancelToken(), session.progressCounter(),
+                    threads, false, 1000L, includeEstimated, checkpointFile);
             LiftingSolver.DetailedSolveReport report = LiftingSolver.solveDetailed(req, session);
-            if (report.candidates().isEmpty()) return new RecoveryOutcome(List.of(), report);
-            return new RecoveryOutcome(
-                    CrackPipeline.recoverWorldSeeds(report.candidates(), hashed), report);
+            if (report.candidates().isEmpty()) return new RecoveryOutcome(List.of(), report, null);
+            // M2.5：候选验证流水线（结构回放 → hash 过滤 → 全量回放），上屏各阶段淘汰量。
+            CandidateVerification.VerificationReport verification = CrackPipeline.verifyCandidates(
+                    report.candidates(), observations, hashed, version, includeEstimated);
+            return new RecoveryOutcome(verification.results(), report, verification);
         }
 
         long worldSeed = worldFolderWorldSeed;
@@ -743,7 +975,8 @@ public final class MainFrame extends JFrame {
         LiftingSolver.DetailedSolveReport report = null;
         if (hasMcaObservations) {
             LiftingSolver.LiftingSearchRequest req = new LiftingSolver.LiftingSearchRequest(
-                    observations, version, structureSeed, null, null, threads, true, 1000, includeEstimated);
+                    observations, version, structureSeed, session.cancelToken(), session.progressCounter(),
+                    threads, true, 1000L, includeEstimated, null);
             report = LiftingSolver.solveDetailed(req, session);
             if (report.candidates().isEmpty()) {
                 throw new IllegalStateException("lifting 求解未得到结构种子候选；请检查 MCA 观测是否来自该世界。");
@@ -756,7 +989,7 @@ public final class MainFrame extends JFrame {
         }
         List<CrackPipeline.WorldSeedResult> direct =
                 List.of(new CrackPipeline.WorldSeedResult(worldSeed, structureSeed));
-        return new RecoveryOutcome(direct, report);
+        return new RecoveryOutcome(direct, report, null);
     }
 
     private long structureSeedOfWorld() {
@@ -764,7 +997,115 @@ public final class MainFrame extends JFrame {
     }
 
     private record RecoveryOutcome(List<CrackPipeline.WorldSeedResult> results,
-                                   LiftingSolver.DetailedSolveReport report) {}
+                                   LiftingSolver.DetailedSolveReport report,
+                                   CandidateVerification.VerificationReport verification) {}
+
+    private record BedrockSolveOutcome(BedrockSolver.SearchReport report, List<Object[]> rows) {}
+
+    /**
+     * 从结果表选中行解析用于校正的结构种子：优先选中行第 2 列（结构种子），否则回退到世界文件夹种子的 48 位。
+     * package-private static 以便单测覆盖；返回空表示无从确定。
+     */
+    static java.util.OptionalLong correctionStructureSeed(javax.swing.JTable table, Long worldFolderSeed) {
+        if (table != null) {
+            int row = table.getSelectedRow();
+            if (row >= 0 && row < table.getRowCount()) {
+                Object cell = table.getValueAt(row, Math.min(1, table.getColumnCount() - 1));
+                if (cell != null) {
+                    String text = cell.toString().trim();
+                    if (!text.isEmpty() && !"—".equals(text) && !text.startsWith("（")) {
+                        try {
+                            return java.util.OptionalLong.of(Long.parseLong(text.replaceAll("[^0-9-]", "")));
+                        } catch (NumberFormatException ignored) {
+                            // 落到世界种子回退。
+                        }
+                    }
+                }
+            }
+        }
+        return worldFolderSeed == null ? java.util.OptionalLong.empty()
+                : java.util.OptionalLong.of(worldFolderSeed & HashedSeeds.MASK48);
+    }
+
+    /** 人工确认的结构起点校正：dry-run 预览 → 用户确认 → 写回（默认备份）。 */
+    private void correctStructureOrigins() {
+        Path world = currentWorldFolder;
+        if (world == null || !Files.isDirectory(world)) {
+            JFileChooser chooser = new JFileChooser();
+            chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+            chooser.setDialogTitle("选择要校正结构的世界文件夹");
+            if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+                status("已取消校正：未选择世界文件夹。");
+                return;
+            }
+            world = chooser.getSelectedFile().toPath();
+            currentWorldFolder = world;
+        }
+        final Path finalWorld = world;
+        java.util.OptionalLong seedOpt = correctionStructureSeed(resultTable, worldFolderWorldSeed);
+        if (!seedOpt.isPresent()) {
+            status("无法确定结构种子：请先选中一行破解结果，或打开含 level.dat 种子的世界文件夹。");
+            return;
+        }
+        final long structureSeed = seedOpt.getAsLong();
+        final String version = capturedVersion();
+        beginSearch("正在生成结构起点校正预览（只读扫描 region）…");
+        SwingWorker<StructureOriginCorrector.CorrectionPlan, Void> worker = new SwingWorker<>() {
+            @Override
+            protected StructureOriginCorrector.CorrectionPlan doInBackground() {
+                try {
+                    return StructureOriginCorrector.plan(finalWorld, structureSeed, version,
+                            StructureOriginCorrector.parseOrigins(null), 1);
+                } catch (IOException e) {
+                    throw new RuntimeException("生成校正预览失败：" + rootMessage(e), e);
+                }
+            }
+
+            @Override
+            protected void done() {
+                endSearch();
+                try {
+                    StructureOriginCorrector.CorrectionPlan plan = get();
+                    String preview = plan.dryRunText();
+                    int choice = JOptionPane.showConfirmDialog(MainFrame.this, preview,
+                            "结构起点校正预览", JOptionPane.YES_NO_OPTION, JOptionPane.INFORMATION_MESSAGE);
+                    if (choice != JOptionPane.YES_OPTION) {
+                        statusArea.setText(statusArea.getText() + "\n已取消校正，未写盘。");
+                        return;
+                    }
+                    beginSearch("正在写回结构起点（自动备份 region 文件）…");
+                    SwingWorker<StructureOriginCorrector.ApplyReport, Void> applyWorker = new SwingWorker<>() {
+                        @Override
+                        protected StructureOriginCorrector.ApplyReport doInBackground() {
+                            try {
+                                return StructureOriginCorrector.apply(plan, true);
+                            } catch (IOException e) {
+                                throw new RuntimeException("写回失败：" + rootMessage(e), e);
+                            }
+                        }
+
+                        @Override
+                        protected void done() {
+                            endSearch();
+                            try {
+                                StructureOriginCorrector.ApplyReport report = get();
+                                statusArea.setText(statusArea.getText() + "\n" + report.summary());
+                                for (String failure : report.failures()) {
+                                    statusArea.setText(statusArea.getText() + "\n  失败：" + failure);
+                                }
+                            } catch (Exception e) {
+                                status("写回失败：" + rootMessage(e));
+                            }
+                        }
+                    };
+                    applyWorker.execute();
+                } catch (Exception e) {
+                    status("生成校正预览失败：" + rootMessage(e));
+                }
+            }
+        };
+        worker.execute();
+    }
 
     private void saveResults() {
         JFileChooser chooser = new JFileChooser();

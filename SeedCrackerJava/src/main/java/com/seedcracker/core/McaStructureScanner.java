@@ -1,12 +1,12 @@
 package com.seedcracker.core;
 
 import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -60,15 +60,20 @@ public final class McaStructureScanner {
     private McaStructureScanner() {}
 
     public static ScanResult scan(Path worldFolder) throws IOException {
+        return scanWithSchema(worldFolder).scan();
+    }
+
+    private static ScanWithSchema scanWithSchema(Path worldFolder) throws IOException {
         long started = System.nanoTime();
         if (worldFolder == null || !Files.isDirectory(worldFolder)) {
             throw new IOException("不是有效世界目录：" + worldFolder);
         }
         Path regionDir = worldFolder.resolve("region");
         if (!Files.isDirectory(regionDir)) {
-            return new ScanResult(worldFolder.resolve("region").toAbsolutePath().normalize(),
+            ScanResult empty = new ScanResult(worldFolder.resolve("region").toAbsolutePath().normalize(),
                     0, 0, 0, List.of(), Map.of(), Map.of(), Map.of(),
                     List.of("世界目录中没有 region 文件夹"), System.nanoTime() - started);
+            return new ScanWithSchema(empty, ReferenceSchema.NONE);
         }
 
         List<Path> regionFiles;
@@ -106,12 +111,16 @@ public final class McaStructureScanner {
         List<String> notes = new ArrayList<>();
         int chunksRead = 0;
         int structuresFound = 0;
+        ReferenceSchema referenceSchema = ReferenceSchema.NONE;
         for (RegionResult result : results) {
             observations.addAll(result.observations);
             result.discovered.forEach(id -> discovered.merge(id, 1, Integer::sum));
             notes.addAll(result.notes);
             chunksRead += result.chunksRead;
             structuresFound += result.structuresFound;
+            if (referenceSchema == ReferenceSchema.NONE && result.referenceSchema != ReferenceSchema.NONE) {
+                referenceSchema = result.referenceSchema;
+            }
         }
         Map<String, SupportStatus> statuses = new TreeMap<>();
         discovered.keySet().forEach(id -> statuses.put(id, supportStatus(id)));
@@ -119,9 +128,10 @@ public final class McaStructureScanner {
         for (StructureObservation obs : observations) {
             originCounts.merge(obs.origin(), 1, Integer::sum);
         }
-        return new ScanResult(regionDir.toAbsolutePath().normalize(), regionFiles.size(), chunksRead,
+        ScanResult scan = new ScanResult(regionDir.toAbsolutePath().normalize(), regionFiles.size(), chunksRead,
                 structuresFound, List.copyOf(observations), Map.copyOf(discovered),
                 Map.copyOf(statuses), Map.copyOf(originCounts), List.copyOf(notes), System.nanoTime() - started);
+        return new ScanWithSchema(scan, referenceSchema);
     }
 
     private static RegionResult scanRegion(Path regionFile) throws IOException {
@@ -153,13 +163,10 @@ public final class McaStructureScanner {
                 continue;
             }
             int compression = bytes[(int) start + 4] & 0xFF;
-            try {
-                byte[] nbtBytes = decompress(compression, bytes, (int) start + 5, (int) payloadLength - 1);
-                if (nbtBytes.length > MAX_DECOMPRESSED_BYTES) {
-                    throw new IOException("解压后 NBT 超过 " + MAX_DECOMPRESSED_BYTES + " 字节");
-                }
-                Map<String, Object> root = NbtReader.read(new ByteArrayInputStream(nbtBytes));
+            try (InputStream nbt = openNbtStream(compression, bytes, (int) start + 5, (int) payloadLength - 1)) {
+                Map<String, Object> root = NbtReader.read(nbt);
                 result.chunksRead++;
+                recordReferenceSchema(result, root);
                 StartsScan scan = scanStarts(root);
                 result.merge(scan);
                 for (String note : scan.notes) {
@@ -266,7 +273,8 @@ public final class McaStructureScanner {
      * 以及 Children[].BB 是否 6 个 int。不修改任何文件。
      */
     public static String audit(Path worldFolder) throws IOException {
-        ScanResult scan = scan(worldFolder);
+        ScanWithSchema scanned = scanWithSchema(worldFolder);
+        ScanResult scan = scanned.scan();
         StringBuilder text = new StringBuilder();
         text.append("核对写回质量（世界：").append(worldFolder).append("）\n");
         text.append("region 文件 ").append(scan.regionFiles())
@@ -306,7 +314,7 @@ public final class McaStructureScanner {
         }
         if (shownEstimate == 0) text.append("  （无）\n");
 
-        ReferenceSchema refSchema = inspectReferenceSchema(worldFolder);
+        ReferenceSchema refSchema = scanned.schema();
         text.append("schema 提示：\n  References 字段类型 = ")
                 .append(refSchema == ReferenceSchema.COMPOUND ? "Compound ✓"
                         : refSchema == ReferenceSchema.LONG_ARRAY ? "LongArray ✗（应为 Compound）" : "未发现/无法判定")
@@ -317,39 +325,16 @@ public final class McaStructureScanner {
 
     private enum ReferenceSchema { COMPOUND, LONG_ARRAY, NONE }
 
-    private static ReferenceSchema inspectReferenceSchema(Path worldFolder) throws IOException {
-        Path regionDir = worldFolder.resolve("region");
-        if (!Files.isDirectory(regionDir)) return ReferenceSchema.NONE;
-        try (var stream = Files.list(regionDir)) {
-            for (Path regionFile : stream.filter(Files::isRegularFile)
-                    .filter(p -> p.getFileName().toString().endsWith(".mca")).sorted().toList()) {
-                byte[] bytes = Files.readAllBytes(regionFile);
-                if (bytes.length < 8192) continue;
-                for (int index = 0; index < 1024; index++) {
-                    int location = readInt(bytes, index * 4);
-                    long offset = location >>> 8L;
-                    int sectors = location & 0xFF;
-                    if (offset == 0 || sectors == 0) continue;
-                    long start = offset * 4096L;
-                    long len = sectors * 4096L;
-                    if (start < 8192 || start + 5L > bytes.length || start + len > bytes.length) continue;
-                    long payloadLength = Integer.toUnsignedLong(readInt(bytes, (int) start));
-                    if (payloadLength < 2 || payloadLength > bytes.length - start - 5L) continue;
-                    int compression = bytes[(int) start + 4] & 0xFF;
-                    try {
-                        Map<String, Object> root = NbtReader.read(new ByteArrayInputStream(decompress(compression, bytes, (int) start + 5, (int) payloadLength - 1)));
-                        Map<String, Object> structures = structuresRoot(root);
-                        if (structures == null || !structures.containsKey("References")) continue;
-                        Object references = structures.get("References");
-                        if (references instanceof Map<?, ?>) return ReferenceSchema.COMPOUND;
-                        if (references instanceof long[]) return ReferenceSchema.LONG_ARRAY;
-                    } catch (Exception ignored) {
-                        // 与 scan 一致：跳过无法解析的 chunk
-                    }
-                }
-            }
-        }
-        return ReferenceSchema.NONE;
+    private record ScanWithSchema(ScanResult scan, ReferenceSchema schema) {}
+
+    /** Reads the same root already decoded for starts; no second pass over region files. */
+    private static void recordReferenceSchema(RegionResult result, Map<String, Object> root) {
+        if (result.referenceSchema != ReferenceSchema.NONE) return;
+        Map<String, Object> structures = structuresRoot(root);
+        if (structures == null || !structures.containsKey("References")) return;
+        Object references = structures.get("References");
+        if (references instanceof Map<?, ?>) result.referenceSchema = ReferenceSchema.COMPOUND;
+        else if (references instanceof long[]) result.referenceSchema = ReferenceSchema.LONG_ARRAY;
     }
 
     private static boolean hasInvalidBb(ScanResult scan) {
@@ -369,22 +354,48 @@ public final class McaStructureScanner {
         };
     }
 
-    private static byte[] decompress(int compression, byte[] payload, int offset, int length) throws IOException {
-        byte[] data = switch (compression) {
-            case 1 -> readAll(new GZIPInputStream(new ByteArrayInputStream(payload, offset, length)));
-            case 2 -> readAll(new InflaterInputStream(new ByteArrayInputStream(payload, offset, length)));
-            case 3 -> Arrays.copyOfRange(payload, offset, offset + length);
+    private static InputStream openNbtStream(int compression, byte[] payload, int offset, int length) throws IOException {
+        InputStream raw = new ByteArrayInputStream(payload, offset, length);
+        InputStream decoded = switch (compression) {
+            case 1 -> new GZIPInputStream(raw);
+            case 2 -> new InflaterInputStream(raw);
+            case 3 -> raw;
             default -> throw new IOException("未知 chunk 压缩类型：" + compression);
         };
-        if (data.length > MAX_DECOMPRESSED_BYTES) {
-            throw new IOException("解压后 NBT 超过 " + MAX_DECOMPRESSED_BYTES + " 字节");
-        }
-        return data;
+        return new BoundedInputStream(decoded, MAX_DECOMPRESSED_BYTES);
     }
 
-    private static byte[] readAll(InputStream in) throws IOException {
-        try (in) {
-            return in.readAllBytes();
+    private static final class BoundedInputStream extends FilterInputStream {
+        private final int limit;
+        private int count;
+
+        BoundedInputStream(InputStream in, int limit) {
+            super(in);
+            this.limit = limit;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int value = super.read();
+            if (value >= 0) count();
+            return value;
+        }
+
+        @Override
+        public int read(byte[] buffer, int off, int len) throws IOException {
+            int read = super.read(buffer, off, len);
+            if (read > 0) count += read;
+            check();
+            return read;
+        }
+
+        private void count() throws IOException {
+            count++;
+            check();
+        }
+
+        private void check() throws IOException {
+            if (count > limit) throw new IOException("解压后 NBT 超过 " + limit + " 字节");
         }
     }
 
@@ -418,6 +429,7 @@ public final class McaStructureScanner {
         final List<String> notes = new ArrayList<>();
         int chunksRead;
         int structuresFound;
+        ReferenceSchema referenceSchema = ReferenceSchema.NONE;
 
         void merge(StartsScan scan) {
             for (String id : scan.discovered) discovered.add(id);

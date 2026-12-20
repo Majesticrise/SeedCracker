@@ -1,5 +1,8 @@
 package com.seedcracker.core;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -18,14 +21,16 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class LiftingSolver {
     private static final int BASE_LOW_BITS = 17;
-    private static final long WANTED_DECLARED_BITS = 40L;
+    private static final double WANTED_EFFECTIVE_BITS = 40.0;
+    private static final double LOG2 = Math.log(2.0);
     private static final int MAX_RESULTS = 1000;
-    private static final int PROGRESS_INTERVAL = 1 << 20;
     private static final int MAX_THREADS = 32;
     private static final int PROFILE_SAMPLE_COUNT = 1 << 12;
     private static final int PROFILE_SAMPLE_REDUCED = 1 << 10;
     private static final int PROFILE_SAMPLE_LIMIT = 1 << 16;
     private static final long PROGRESS_THROTTLE_NANOS = 100_000_000L;
+    private static final long CHECKPOINT_SAVE_INTERVAL_NANOS = 5_000_000_000L;
+    private static final long WORK_STEAL_CHUNK = 1L << 16;
 
     private LiftingSolver() {}
 
@@ -54,13 +59,15 @@ public final class LiftingSolver {
             int threads,
             boolean stopAfterFirst,
             long maxResults,
-            boolean includeEstimated
+            boolean includeEstimated,
+            Path checkpointFile,
+            boolean workSteal
     ) {
         public LiftingSearchRequest(List<StructureObservation> observations, String version,
                                     Long expectedStructureSeed, AtomicBoolean cancelToken,
                                     int threads, boolean stopAfterFirst, long maxResults) {
             this(observations, version, expectedStructureSeed, cancelToken, new AtomicLong(),
-                    threads, stopAfterFirst, maxResults, false);
+                    threads, stopAfterFirst, maxResults, false, null, true);
         }
 
         public LiftingSearchRequest(List<StructureObservation> observations, String version,
@@ -68,7 +75,7 @@ public final class LiftingSolver {
                                     AtomicLong progressCounter, int threads, boolean stopAfterFirst,
                                     long maxResults) {
             this(observations, version, expectedStructureSeed, cancelToken, progressCounter,
-                    threads, stopAfterFirst, maxResults, false);
+                    threads, stopAfterFirst, maxResults, false, null, true);
         }
 
         public LiftingSearchRequest(List<StructureObservation> observations, String version,
@@ -76,11 +83,23 @@ public final class LiftingSolver {
                                     int threads, boolean stopAfterFirst, long maxResults,
                                     boolean includeEstimated) {
             this(observations, version, expectedStructureSeed, cancelToken, new AtomicLong(),
-                    threads, stopAfterFirst, maxResults, includeEstimated);
+                    threads, stopAfterFirst, maxResults, includeEstimated, null, true);
         }
 
+        /** 传 checkpoint 时自动使用 FIXED 分片（动态领取无法安全保存完成区间）。 */
+        public LiftingSearchRequest(List<StructureObservation> observations, String version,
+                                    Long expectedStructureSeed, AtomicBoolean cancelToken,
+                                    AtomicLong progressCounter, int threads, boolean stopAfterFirst,
+                                    long maxResults, boolean includeEstimated, Path checkpointFile) {
+            this(observations, version, expectedStructureSeed, cancelToken, progressCounter,
+                    threads, stopAfterFirst, maxResults, includeEstimated, checkpointFile,
+                    checkpointFile == null);
+        }
+
+
         public static LiftingSearchRequest of(List<StructureObservation> observations, String version) {
-            return new LiftingSearchRequest(observations, version, null, new AtomicBoolean(), new AtomicLong(), 0, false, MAX_RESULTS, false);
+            return new LiftingSearchRequest(observations, version, null, new AtomicBoolean(), new AtomicLong(),
+                    0, false, MAX_RESULTS, false, null, true);
         }
     }
 
@@ -103,7 +122,15 @@ public final class LiftingSolver {
             long lowStageNanos,
             long highStageNanos,
             List<ConstraintProfile> profiles,
-            int excludedEstimated
+            int excludedEstimated,
+            /** 本次搜索的工作项总数：低位候选数 × 每低位候选工作项数。 */
+            long totalWork,
+            /** 被选作逆向枚举基准的约束在 profiles 里的槽位；验证快路径为 -1。 */
+            int enumerationSlot,
+            /** 每个低位候选分配的固定工作项数（接受分支 + 拒绝分支的上界）。 */
+            long workPerLowCandidate,
+            /** 被选作逆向枚举基准的结构类型；验证快路径为 null。 */
+            StructureKind enumerationKind
     ) {
         public long elapsedMillis() { return elapsedNanos / 1_000_000L; }
 
@@ -117,10 +144,9 @@ public final class LiftingSolver {
             return highCandidatesScanned / (highStageNanos / 1_000_000_000.0);
         }
 
-        /** 本次搜索需要扫描的高位候选总数（低位候选数 × 本次 upperCount）。 */
+        /** 本次搜索需要扫描的工作项总数（低位候选数 × 每低位候选工作项数）。 */
         public long totalHighCandidates() {
-            long upperCount = 1L << (48 - lowBits);
-            return upperCount * Math.max(1, lowCandidates);
+            return totalWork;
         }
 
         /** 按当前吞吐估算剩余时间；无法估算时返回 -1。 */
@@ -138,7 +164,7 @@ public final class LiftingSolver {
 
     public static double declaredBits(StructureKind kind, String version) {
         int offset = StructureConfig.forStructure(kind, version).offset();
-        return Math.log((double) offset * offset) / Math.log(2.0);
+        return 2.0 * Math.log(offset) / LOG2;
     }
 
     public static Map<StructureKind, Double> declaredBitsByKind(List<StructureObservation> observations, String version) {
@@ -184,13 +210,222 @@ public final class LiftingSolver {
         return bits;
     }
 
-    /** Low-stage width: 17 + max lifting factor bits, clamped to [18, 22]. */
+    /** Remove exact duplicate constraints; duplicate checks cannot narrow the solution set. */
+    private static List<StructureData> dedupeConstraints(List<StructureData> data) {
+        Map<String, StructureData> unique = new LinkedHashMap<>();
+        for (StructureData item : data) {
+            String key = item.kind + ":" + item.baseRegionSeed + ":"
+                    + item.config.offset() + ":" + item.offsetX + ":" + item.offsetZ;
+            unique.putIfAbsent(key, item);
+        }
+        return List.copyOf(unique.values());
+    }
+
+    /** Low-stage factor bits are zero for odd and power-of-two offsets: those constraints are neutral. */
+    private static List<StructureData> activeLowStageConstraints(List<StructureData> data) {
+        List<StructureData> active = new ArrayList<>();
+        for (StructureData item : data) {
+            if (StructureConfig.lowStageFactorBits(item.config.offset()) > 0) active.add(item);
+        }
+        return active;
+    }
+
+    /**
+     * Adaptive lifting low-bit filter. Only non-power-of-two offsets with a trailing factor 2^k
+     * can constrain low seed bits; odd and power-of-two offsets stay neutral. Bits are clamped to
+     * [17, 22]; k=0 contributes no low-stage acceleration. {@code effectiveMaxK = lowBits - 17}
+     * is the number of high bits of the first draw that the low candidate really determines.
+     */
     private static int lowBitsFor(List<StructureData> effective) {
-        int maxK = 1; // at least 2^18 so the low stage is never empty
+        int maxK = 0;
         for (StructureData data : effective) {
             maxK = Math.max(maxK, StructureConfig.lowStageFactorBits(data.config.offset()));
         }
         return Math.min(22, BASE_LOW_BITS + maxK);
+    }
+
+    /** 按低位过滤收集候选低位；{@code maxBits} 钳制每条约束实际检查的位数。 */
+    private static long[] collectLowCandidates(List<StructureData> effective, int lowBits, int maxBits,
+                                               AtomicBoolean requestToken, AtomicBoolean sessionToken) {
+        int lowCount = 1 << lowBits;
+        long lowMask = lowCount - 1L;
+        long[] lowCandidatesBuffer = new long[Math.min(lowCount, 1 << 16)];
+        int lowCandidateCount = 0;
+        JavaRandom lowScratch = new JavaRandom(0L);
+        // Check the strongest low-stage constraints first; this only changes evaluation order.
+        List<StructureData> lowOrder = activeLowStageConstraints(effective);
+        lowOrder.sort((a, b) -> {
+            int byFactor = Integer.compare(StructureConfig.lowStageFactorBits(b.config.offset()),
+                    StructureConfig.lowStageFactorBits(a.config.offset()));
+            if (byFactor != 0) return byFactor;
+            return Integer.compare(a.config.offset(), b.config.offset());
+        });
+        for (int lower = 0; lower < lowCount; lower++) {
+            if (isCancelled(requestToken, sessionToken)) break;
+            long lowerBits = lower & lowMask;
+            boolean ok = true;
+            for (StructureData data : lowOrder) {
+                if (!data.liftingLowBitsMatch(lowerBits, lowScratch, maxBits)) { ok = false; break; }
+            }
+            if (ok) {
+                if (lowCandidateCount == lowCandidatesBuffer.length) {
+                    lowCandidatesBuffer = Arrays.copyOf(lowCandidatesBuffer, lowCandidatesBuffer.length * 2);
+                }
+                lowCandidatesBuffer[lowCandidateCount++] = lowerBits;
+            }
+        }
+        return Arrays.copyOf(lowCandidatesBuffer, lowCandidateCount);
+    }
+
+    /**
+     * 逆向枚举的工作规划：给定低位候选，枚举所选约束的第一次 next(31) 抽取值 d1，
+     * 而不是枚举种子的高位。
+     *
+     * <p>对所选约束（offset = o，目标 x = ox，k = v2(o)，e = effectiveMaxK）：
+     * <ul>
+     *   <li>接受分支：d1 ≡ ox (mod o) 且 d1 ≡ rho (mod 2^e)，步长 {@code step = lcm(o, 2^e)}，
+     *       兼容条件 {@code rho ≡ ox (mod 2^min(k, e))}。</li>
+     *   <li>拒绝分支（非 2 幂）：d1 ∈ [2^31 - (2^31 mod o), 2^31) 且 d1 ≡ rho (mod 2^e)。</li>
+     *   <li>2 的幂：d1 ∈ [lo, hi) 且 d1 ≡ rho (mod 2^e)，无拒绝分支。</li>
+     * </ul>
+     * 每个低位候选分配固定上界 {@code M = acceptedBound + rejectedBound} 个工作项，
+     * 越界的 sub 直接跳过但计入进度。
+     */
+    record WorkPlan(
+            int lowBits,
+            int effectiveMaxK,
+            long[] lowCandidates,
+            long workPerLowCandidate,
+            long totalWork,
+            int enumerationSlot,
+            StructureKind enumerationKind,
+            long enumerationBase,
+            long step,
+            long acceptedBound,
+            long rejectedBound,
+            long[] acceptedFirst,
+            long[] acceptedCount,
+            long[] rejectedFirst,
+            long[] rejectedCount,
+            int[] otherSlots
+    ) {}
+
+    /** 测试/诊断用：按约束原顺序直接构造工作规划（不做 profile 排序）。 */
+    static WorkPlan plan(List<StructureData> effective) {
+        int lowBits = lowBitsFor(effective);
+        int effectiveMaxK = lowBits - BASE_LOW_BITS;
+        long[] lowCandidates = collectLowCandidates(effective, lowBits, effectiveMaxK,
+                new AtomicBoolean(), new AtomicBoolean());
+        StructureData[] ordered = effective.toArray(StructureData[]::new);
+        ConstraintCheck[] constraints = new ConstraintCheck[ordered.length];
+        for (int i = 0; i < ordered.length; i++) constraints[i] = new ConstraintCheck(ordered[i]);
+        return buildWorkPlan(ordered, constraints, lowBits, effectiveMaxK, lowCandidates);
+    }
+
+    /** 每个低位候选的固定工作项上界（接受分支 + 拒绝分支）。 */
+    static long workPerLowCandidate(StructureData data, int effectiveMaxK) {
+        int offset = data.config.offset();
+        if (offset <= 0) return Long.MAX_VALUE;
+        long mod = 1L << effectiveMaxK;
+        if (SeedInversion.isPowerOfTwo(offset)) {
+            int p = 31 - Integer.numberOfLeadingZeros(offset);
+            long lo = (long) data.offsetX << (31 - p);
+            long hi = (long) (data.offsetX + 1) << (31 - p);
+            return ceilDiv(hi - lo, mod);
+        }
+        long rej = SeedInversion.DRAW_LIMIT % offset;
+        long step = SeedInversion.acceptedStep(offset, effectiveMaxK);
+        return ceilDiv(SeedInversion.DRAW_LIMIT - rej, step) + ceilDiv(rej, mod);
+    }
+
+    private static long ceilDiv(long a, long b) {
+        return (a + b - 1L) / b;
+    }
+
+    private static WorkPlan buildWorkPlan(StructureData[] ordered, ConstraintCheck[] constraints,
+                                          int lowBits, int effectiveMaxK, long[] lowCandidates) {
+        int bestSlot = 0;
+        long bestWork = Long.MAX_VALUE;
+        int bestOffset = Integer.MIN_VALUE;
+        for (int i = 0; i < ordered.length; i++) {
+            long work = workPerLowCandidate(ordered[i], effectiveMaxK);
+            if (work < bestWork || (work == bestWork && ordered[i].config.offset() > bestOffset)) {
+                bestWork = work;
+                bestOffset = ordered[i].config.offset();
+                bestSlot = i;
+            }
+        }
+        StructureData chosen = ordered[bestSlot];
+        int offset = chosen.config.offset();
+        int ox = chosen.offsetX;
+        boolean powerOfTwo = SeedInversion.isPowerOfTwo(offset);
+        int rhoCount = 1 << effectiveMaxK;
+        long mod = 1L << effectiveMaxK;
+        long step = SeedInversion.acceptedStep(offset, effectiveMaxK);
+        long lo;
+        long hi;
+        long acceptedLimit;
+        long rejectedBound;
+        long rejectedStart;
+        if (powerOfTwo) {
+            int p = 31 - Integer.numberOfLeadingZeros(offset);
+            lo = (long) ox << (31 - p);
+            hi = (long) (ox + 1) << (31 - p);
+            acceptedLimit = hi;
+            rejectedBound = 0L;
+            rejectedStart = SeedInversion.DRAW_LIMIT;
+        } else {
+            rejectedStart = SeedInversion.rejectedStart(offset);
+            acceptedLimit = rejectedStart;
+            rejectedBound = ceilDiv(SeedInversion.DRAW_LIMIT - rejectedStart, mod);
+            lo = 0L;
+            hi = 0L;
+        }
+        long acceptedBound = powerOfTwo ? ceilDiv(hi - lo, mod) : ceilDiv(acceptedLimit, step);
+        long[] acceptedFirst = new long[rhoCount];
+        long[] acceptedCount = new long[rhoCount];
+        long[] rejectedFirst = new long[rhoCount];
+        long[] rejectedCount = new long[rhoCount];
+        for (int rho = 0; rho < rhoCount; rho++) {
+            long first = SeedInversion.acceptedResidue(offset, ox, effectiveMaxK, rho);
+            acceptedFirst[rho] = first;
+            if (first >= 0 && first < acceptedLimit) {
+                acceptedCount[rho] = (acceptedLimit - 1 - first) / step + 1;
+            }
+            if (powerOfTwo) {
+                rejectedFirst[rho] = -1L;
+            } else {
+                long rejFirst = rejectedStart + ((rho - rejectedStart) & (mod - 1));
+                if (rejFirst < SeedInversion.DRAW_LIMIT) {
+                    rejectedFirst[rho] = rejFirst;
+                    rejectedCount[rho] = (SeedInversion.DRAW_LIMIT - 1 - rejFirst) / mod + 1;
+                } else {
+                    rejectedFirst[rho] = -1L;
+                }
+            }
+        }
+        int[] otherSlots = new int[constraints.length - 1];
+        int cursor = 0;
+        for (int slot = 0; slot < constraints.length; slot++) {
+            if (slot != bestSlot) otherSlots[cursor++] = slot;
+        }
+        long workPerLow = acceptedBound + rejectedBound;
+        long totalWork = lowCandidates.length * workPerLow;
+        return new WorkPlan(lowBits, effectiveMaxK, lowCandidates, workPerLow, totalWork, bestSlot,
+                chosen.kind, chosen.baseRegionSeed, step, acceptedBound, rejectedBound, acceptedFirst,
+                acceptedCount, rejectedFirst, rejectedCount, otherSlots);
+    }
+
+    /** 每个低位候选的预计算状态：r、rho、接受/拒绝分支的首项与计数。 */
+    private static void prepareLow(long lowerBits, WorkPlan plan, int rhoMask, long[] out) {
+        long s1 = SeedInversion.firstState(lowerBits, plan.enumerationBase());
+        out[0] = s1 & SeedInversion.LOW_STATE_MASK;
+        int rho = (int) ((s1 >>> 17) & rhoMask);
+        out[1] = rho;
+        out[2] = plan.acceptedFirst()[rho];
+        out[3] = plan.acceptedCount()[rho];
+        out[4] = plan.rejectedFirst()[rho];
+        out[5] = plan.rejectedCount()[rho];
     }
 
     public static List<Long> solve(List<StructureObservation> observations, String version) {
@@ -210,6 +445,11 @@ public final class LiftingSolver {
         if (request == null) throw new IllegalArgumentException("搜索请求不能为空");
         SearchSession activeSession = session == null ? SearchSession.none() : session;
         SearchListener listener = activeSession.listener();
+        if (request.checkpointFile() != null && request.workSteal()) {
+            CoreException error = new CoreException("断点续搜与工作窃取模式互斥：启用断点时必须使用 FIXED 分片");
+            listener.onFailure(error);
+            throw error;
+        }
 
         List<StructureObservation> candidates = request.observations() == null ? List.of()
                 : request.observations().stream().filter(obs -> obs != null && obs.kind() != null).toList();
@@ -224,9 +464,9 @@ public final class LiftingSolver {
         List<StructureData> all = filtered.stream()
                 .map(obs -> new StructureData(obs, StructureConfig.forStructure(obs.kind(), request.version())))
                 .toList();
-        List<StructureData> effectiveAll = all.stream()
+        List<StructureData> effectiveAll = dedupeConstraints(all.stream()
                 .filter(data -> data.kind != StructureKind.PILLAGER_OUTPOST)
-                .toList();
+                .toList());
         if (effectiveAll.isEmpty()) {
             CoreException error = new CoreException(
                     "没有可用于过滤的结构约束：当前观测只有掠夺者前哨站这类无效约束，请补充其它结构观测");
@@ -236,13 +476,14 @@ public final class LiftingSolver {
         // effective is already the lifting admission gate: all bit components are non-negative
         // and effective excludes only non-gating observations, so effective >= 40 implies
         // declared >= 40. declared is still shown separately for diagnostics.
-        if (effectiveBits < WANTED_DECLARED_BITS) {
+        if (effectiveBits < WANTED_EFFECTIVE_BITS) {
             CoreException error = CoreException.notEnoughDeclaredOrEffectiveBits(declared, effectiveBits,
-                    WANTED_DECLARED_BITS);
+                    WANTED_EFFECTIVE_BITS);
             listener.onFailure(error);
             throw error;
         }
         int lowBits = lowBitsFor(effectiveAll);
+        int effectiveMaxK = lowBits - BASE_LOW_BITS;
 
         AtomicBoolean requestToken = request.cancelToken() == null ? new AtomicBoolean() : request.cancelToken();
         AtomicBoolean sessionToken = activeSession.cancelToken();
@@ -279,39 +520,14 @@ public final class LiftingSolver {
             DetailedSolveReport report = new DetailedSolveReport(result, matches ? 1 : 0, declared,
                     effectiveBits, lowStageBits, lowBits, elapsed,
                     matches ? 1 : 0, checks, Map.copyOf(rejected), 1,
-                    isCancelled(requestToken, sessionToken), matches, elapsed, 0L, List.of(), excludedEstimated);
+                    isCancelled(requestToken, sessionToken), matches, elapsed, 0L, List.of(), excludedEstimated,
+                    1L, -1, 0L, null);
             listener.onFinish(SolveReport.from(report));
             return report;
         }
 
-        int lowCount = 1 << lowBits;
-        long lowMask = lowCount - 1L;
-        long[] lowCandidatesBuffer = new long[Math.min(lowCount, 1 << 16)];
-        int lowCandidateCount = 0;
-        JavaRandom lowScratch = new JavaRandom(0L);
-        // Check the strongest low-stage constraints first; this only changes evaluation order.
-        List<StructureData> lowOrder = new ArrayList<>(effectiveAll);
-        lowOrder.sort((a, b) -> {
-            int byFactor = Integer.compare(StructureConfig.lowStageFactorBits(b.config.offset()),
-                    StructureConfig.lowStageFactorBits(a.config.offset()));
-            if (byFactor != 0) return byFactor;
-            return Integer.compare(a.config.offset(), b.config.offset());
-        });
-        for (int lower = 0; lower < lowCount; lower++) {
-            if (isCancelled(requestToken, sessionToken)) break;
-            long lowerBits = lower & lowMask;
-            boolean ok = true;
-            for (StructureData data : lowOrder) {
-                if (!data.liftingLowBitsMatch(lowerBits, lowScratch)) { ok = false; break; }
-            }
-            if (ok) {
-                if (lowCandidateCount == lowCandidatesBuffer.length) {
-                    lowCandidatesBuffer = Arrays.copyOf(lowCandidatesBuffer, lowCandidatesBuffer.length * 2);
-                }
-                lowCandidatesBuffer[lowCandidateCount++] = lowerBits;
-            }
-        }
-        long[] lowCandidates = Arrays.copyOf(lowCandidatesBuffer, lowCandidateCount);
+        long[] lowCandidates = collectLowCandidates(effectiveAll, lowBits, effectiveMaxK,
+                requestToken, sessionToken);
         long lowStageNanos = System.nanoTime() - started;
 
         // Constraint profiles: selectivity and per-check cost are measured on a fixed sample of
@@ -319,9 +535,12 @@ public final class LiftingSolver {
         List<ConstraintProfile> profiles = profileConstraints(
                 effectiveAll, lowCandidates, request.version(), requestToken, sessionToken, lowBits);
         ConstraintCheck[] constraints = new ConstraintCheck[profiles.size()];
+        StructureData[] ordered = new StructureData[profiles.size()];
         for (int slot = 0; slot < profiles.size(); slot++) {
-            constraints[slot] = new ConstraintCheck(profiles.get(slot).data());
+            ordered[slot] = profiles.get(slot).data();
+            constraints[slot] = new ConstraintCheck(ordered[slot]);
         }
+        WorkPlan plan = buildWorkPlan(ordered, constraints, lowBits, effectiveMaxK, lowCandidates);
 
         AtomicBoolean stop = new AtomicBoolean(false);
         AtomicBoolean cancelled = new AtomicBoolean(isCancelled(requestToken, sessionToken));
@@ -329,43 +548,87 @@ public final class LiftingSolver {
         AtomicLong checks = new AtomicLong();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         AtomicLong resultCount = new AtomicLong();
-        // Primitive counters indexed by constraint position: the hot path must not do
-        // HashMap lookups or boxing for ~600M rejections.
+        Path checkpointFile = request.checkpointFile();
+        long totalWork = plan.totalWork();
+        String problemDigest = checkpointFile == null ? null : SearchCheckpoint.liftingProblemDigest(
+                request.observations(), request.version(), request.includeEstimated());
+        List<SearchCheckpoint.Stripe> restoredStripes = null;
+        boolean restoring = false;
+        if (checkpointFile != null) {
+            try {
+                restoredStripes = SearchCheckpoint.load(checkpointFile, SearchCheckpoint.KIND_LIFTING, problemDigest)
+                        .map(SearchCheckpoint.Snapshot::stripes).orElse(null);
+                restoring = restoredStripes != null;
+            } catch (Exception e) {
+                failure.set(e);
+            }
+        }
+        final boolean resumedFromCheckpoint = restoring;
         AtomicLongArray rejectedBySlot = new AtomicLongArray(constraints.length);
+        int stripes = threads;
+        boolean workSteal = request.workSteal() && checkpointFile == null;
+        // FIXED 模式（含断点续搜）按连续工作区间切分；WORK_STEAL 用全局游标动态领取。
+        AtomicLong workCursor = new AtomicLong();
+        AtomicLongArray stripeCursors = workSteal ? null : new AtomicLongArray(stripes);
         List<List<Long>> stripeResults = new ArrayList<>();
-        boolean serialSearch = threads == 1;
-        int stripes = serialSearch ? 1 : threads;
-        for (int i = 0; i < stripes; i++) stripeResults.add(new ArrayList<>());
-        long upperCount = 1L << (48 - lowBits);
-        long progressTotal = upperCount * Math.max(1, lowCandidates.length);
-
+        List<Long> restoredCandidates = new ArrayList<>();
+        for (int i = 0; i < stripes; i++) {
+            stripeResults.add(java.util.Collections.synchronizedList(new ArrayList<>()));
+        }
+        if (restoredStripes != null) {
+            if (restoredStripes.size() != stripes) {
+                CoreException error = new CoreException("断点分片数与当前线程数不一致（断点="
+                        + restoredStripes.size() + "，当前=" + stripes + "），请用相同线程数续搜");
+                listener.onFailure(error);
+                throw error;
+            }
+            for (int i = 0; i < stripes; i++) {
+                long cursor = Math.max(0L, restoredStripes.get(i).cursor());
+                stripeCursors.set(i, cursor);
+                restoredCandidates.addAll(restoredStripes.get(i).candidates());
+            }
+        }
         long highStart = System.nanoTime();
         ExecutorService executor = null;
         if (!cancelled.get() && lowCandidates.length > 0) {
-            executor = serialSearch ? null : Executors.newFixedThreadPool(threads);
+            executor = threads == 1 ? null : Executors.newFixedThreadPool(threads);
             try {
                 List<Future<?>> futures = new ArrayList<>();
                 for (int stripe = 0; stripe < stripes; stripe++) {
-                    int stripeIndex = stripe;
+                    final int stripeIndex = stripe;
                     Callable<Void> task = () -> {
-                        scanStripe(
-                                stripeIndex, stripes, lowBits, lowCandidates, constraints,
-                                request.expectedStructureSeed(), request.stopAfterFirst(), effectiveMaxResults,
-                                requestToken, sessionToken, stop, cancelled, highScanned, checks,
-                                progressCounter, progressTotal, rejectedBySlot,
-                                stripeResults.get(stripeIndex), failure, resultCount, listener);
+                        if (workSteal) {
+                            while (!stop.get() && !isCancelled(requestToken, sessionToken)) {
+                                long lo = workCursor.getAndAdd(WORK_STEAL_CHUNK);
+                                if (lo >= totalWork) break;
+                                scanRange(lo, Math.min(totalWork, lo + WORK_STEAL_CHUNK), plan, constraints,
+                                        request.expectedStructureSeed(), request.stopAfterFirst(),
+                                        effectiveMaxResults, requestToken, sessionToken, stop, cancelled,
+                                        highScanned, checks, progressCounter, rejectedBySlot,
+                                        stripeResults.get(stripeIndex), failure, resultCount, listener, null,
+                                        stripeIndex);
+                            }
+                        } else {
+                            long start = totalWork * stripeIndex / stripes;
+                            long end = totalWork * (stripeIndex + 1L) / stripes;
+                            if (resumedFromCheckpoint) start = Math.max(start, stripeCursors.get(stripeIndex));
+                            stripeCursors.set(stripeIndex, start);
+                            scanRange(start, end, plan, constraints, request.expectedStructureSeed(),
+                                    request.stopAfterFirst(), effectiveMaxResults, requestToken, sessionToken,
+                                    stop, cancelled, highScanned, checks, progressCounter, rejectedBySlot,
+                                    stripeResults.get(stripeIndex), failure, resultCount, listener,
+                                    stripeCursors, stripeIndex);
+                        }
                         return null;
                     };
                     if (executor == null) {
-                        scanStripe(
-                                stripeIndex, stripes, lowBits, lowCandidates, constraints,
-                                request.expectedStructureSeed(), request.stopAfterFirst(), effectiveMaxResults,
-                                requestToken, sessionToken, stop, cancelled, highScanned, checks,
-                                progressCounter, progressTotal, rejectedBySlot,
-                                stripeResults.get(stripeIndex), failure, resultCount, listener);
+                        try { task.call(); } catch (Exception e) { failure.compareAndSet(null, e); }
                     } else futures.add(executor.submit(task));
                 }
-                if (executor != null) {
+                if (checkpointFile != null) {
+                    saveCheckpointsPeriodically(checkpointFile, problemDigest, totalWork, stripeCursors,
+                            stripeResults, executor, futures, cancelled, failure, listener, workCursor, workSteal);
+                } else if (executor != null) {
                     for (Future<?> future : futures) future.get();
                 }
             } catch (InterruptedException e) {
@@ -385,16 +648,24 @@ public final class LiftingSolver {
             Throwable cause = failure.get();
             listener.onFailure(cause);
             if (cause instanceof RuntimeException runtime) throw runtime;
-            throw new IllegalStateException("lifting 并行搜索失败：" + cause.getMessage(), cause);
+            if (cause instanceof IOException io) throw new IllegalStateException("断点读取失败：" + io.getMessage(), io);
+            throw new IllegalStateException("lifting 搜索失败：" + cause.getMessage(), cause);
         }
 
         List<Long> result = new ArrayList<>();
+        // 恢复的候选只上屏，不重放 onCandidate 回调。
+        result.addAll(restoredCandidates);
         for (List<Long> stripe : stripeResults) {
             result.addAll(stripe);
             if (result.size() >= (int) Math.min(effectiveMaxResults, Integer.MAX_VALUE)) break;
         }
         if (result.size() > effectiveMaxResults) {
             result = new ArrayList<>(result.subList(0, (int) effectiveMaxResults));
+        }
+        if (isCancelled(requestToken, sessionToken)) cancelled.set(true);
+        if (checkpointFile != null && !cancelled.get()) {
+            try { java.nio.file.Files.deleteIfExists(checkpointFile); }
+            catch (IOException e) { listener.onCheckpointWarning("断点清理失败：" + e.getMessage()); }
         }
         boolean stoppedEarly = stop.get() && !cancelled.get();
         Map<StructureKind, Long> rejected = new LinkedHashMap<>();
@@ -405,97 +676,125 @@ public final class LiftingSolver {
         DetailedSolveReport report = new DetailedSolveReport(List.copyOf(result), lowCandidates.length, declared,
                 effectiveBits, lowStageBits, lowBits, System.nanoTime() - started,
                 highScanned.get(), checks.get(), Map.copyOf(rejected), stripes, cancelled.get(), stoppedEarly,
-                lowStageNanos, highStageNanos, List.copyOf(profiles), excludedEstimated);
+                lowStageNanos, highStageNanos, List.copyOf(profiles), excludedEstimated,
+                totalWork, plan.enumerationSlot(), plan.workPerLowCandidate(), plan.enumerationKind());
         listener.onFinish(SolveReport.from(report));
         return report;
     }
 
-    private static void scanStripe(int stripe, int threads, int lowBits,
-                                   long[] lowCandidates,
-                                   ConstraintCheck[] constraints,
-                                   Long expectedSeed,
-                                   boolean stopAfterFirst,
-                                   long maxResults,
-                                   AtomicBoolean requestToken,
-                                   AtomicBoolean sessionToken,
-                                   AtomicBoolean stop,
-                                   AtomicBoolean cancelled,
-                                   AtomicLong highScanned,
-                                   AtomicLong checks,
-                                   AtomicLong progressCounter,
-                                   long progressTotal,
-                                   AtomicLongArray rejectedBySlot,
-                                   List<Long> output,
-                                   AtomicReference<Throwable> failure,
-                                   AtomicLong resultCount,
-                                   SearchListener listener) {
-        JavaRandom scratch = new JavaRandom(0L);
-        long upperCount = 1L << (48 - lowBits);
-        long stride = upperCount / threads;
-        long upperStart = stripe * stride;
-        long upperEnd = stripe == threads - 1 ? upperCount : upperStart + stride;
-        long seedBase = (upperStart << lowBits);
+    /**
+     * 扫描扁平工作区间 [start, end)。工作单元 i 解码为 lowIndex = i / M、sub = i % M；
+     * sub 映射到所选约束的接受分支（d1 = D0 + sub*step）或拒绝分支（d1 ∈ 拒绝带）。
+     * FIXED 模式每个 stripe 传自己的区间并用 cursorState 记录下一条已提交的工作，WORK_STEAL 传 null。
+     */
+    private static void scanRange(long start, long end, WorkPlan plan, ConstraintCheck[] constraints,
+                                  Long expectedSeed, boolean stopAfterFirst, long maxResults,
+                                  AtomicBoolean requestToken, AtomicBoolean sessionToken,
+                                  AtomicBoolean stop, AtomicBoolean cancelled, AtomicLong highScanned,
+                                  AtomicLong checks, AtomicLong progressCounter,
+                                  AtomicLongArray rejectedBySlot, List<Long> output,
+                                  AtomicReference<Throwable> failure, AtomicLong resultCount,
+                                  SearchListener listener, AtomicLongArray cursorState, int stripeIndex) {
+        long workPerLow = plan.workPerLowCandidate();
+        long totalWork = plan.totalWork();
+        long[] lowCandidates = plan.lowCandidates();
+        int enumSlot = plan.enumerationSlot();
+        ConstraintCheck enumCheck = constraints[enumSlot];
+        int[] otherSlots = plan.otherSlots();
+        long acceptedBound = plan.acceptedBound();
+        long step = plan.step();
+        long rejectedStep = 1L << plan.effectiveMaxK();
+        int rhoMask = (1 << plan.effectiveMaxK()) - 1;
+        int n = constraints.length;
         long localHigh = 0;
         long localChecks = 0;
         long lastProgressNanos = System.nanoTime();
-        int n = constraints.length;
         long[] localRejected = new long[n];
+        long[] lowState = new long[6];
+        long work = start;
         try {
-            for (long lower : lowCandidates) {
-                if (stop.get() || isCancelled(requestToken, sessionToken)) return;
-                long seed = seedBase | lower;
-                long upperDelta = 1L << lowBits;
-                int checkMask = (1 << 16) - 1;
-                for (long upper = upperStart; upper < upperEnd; upper++) {
-                    // Flush thread-local counters at checkpoints instead of per candidate:
-                    // per-candidate atomics dominated the cost of a large scan.
-                    if ((upper & (PROGRESS_INTERVAL - 1)) == 0) {
-                        flushCounters(localHigh, localChecks, localRejected,
-                                highScanned, checks, progressCounter, rejectedBySlot);
-                        localHigh = 0;
-                        localChecks = 0;
-                        if (isCancelled(requestToken, sessionToken) || stop.get()) return;
-                        long now = System.nanoTime();
-                        if (now - lastProgressNanos >= PROGRESS_THROTTLE_NANOS) {
-                            lastProgressNanos = now;
-                            listener.onProgress(progressCounter.get(), progressTotal);
-                        }
-                    } else if ((upper & checkMask) == 0 && (stop.get() || isCancelled(requestToken, sessionToken))) {
-                        return;
-                    }
+            while (work < end) {
+                long blockEnd = Math.min(end, work + WORK_STEAL_CHUNK);
+                long lowIndexLong = work / workPerLow;
+                long sub = work - lowIndexLong * workPerLow;
+                int lowIndex = (int) lowIndexLong;
+                prepareLow(lowCandidates[lowIndex], plan, rhoMask, lowState);
+                while (work < blockEnd) {
                     localHigh++;
-                    boolean ok = true;
-                    for (int slot = 0; slot < n; slot++) {
+                    long r = lowState[0];
+                    long d1 = -1L;
+                    boolean acceptedBranch = sub < acceptedBound;
+                    if (acceptedBranch) {
+                        long accepted = lowState[3];
+                        long d0 = lowState[2];
+                        if (sub < accepted && d0 >= 0) d1 = d0 + sub * step;
+                    } else {
+                        long rejCount = lowState[5];
+                        long rejFirst = lowState[4];
+                        long rejectedSub = sub - acceptedBound;
+                        if (rejectedSub < rejCount && rejFirst >= 0) {
+                            d1 = rejFirst + rejectedSub * rejectedStep;
+                        }
+                    }
+                    if (d1 >= 0) {
+                        long s1 = (d1 << SeedInversion.LOW_STATE_BITS) | r;
+                        long stateAfterX = acceptedBranch ? s1 : enumCheck.firstCoordinateState(s1);
                         localChecks++;
-                        if (!constraints[slot].matches(seed, scratch)) {
-                            localRejected[slot]++;
-                            ok = false;
-                            break;
+                        if (stateAfterX < 0 || !enumCheck.matchesSecondCoordinate(stateAfterX)) {
+                            localRejected[enumSlot]++;
+                        } else {
+                            long seed = SeedInversion.seedFromFirstState(s1, plan.enumerationBase());
+                            boolean ok = true;
+                            for (int i = 0; i < otherSlots.length; i++) {
+                                int slot = otherSlots[i];
+                                localChecks++;
+                                if (!constraints[slot].matches(seed)) {
+                                    localRejected[slot]++;
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (ok) {
+                                long count = resultCount.incrementAndGet();
+                                if (count > maxResults) {
+                                    stop.set(true);
+                                    return;
+                                }
+                                output.add(seed);
+                                if (!listener.onCandidate(seed)) {
+                                    stop.set(true);
+                                    return;
+                                }
+                                boolean matchedExpected = expectedSeed != null
+                                        && seed == (expectedSeed & HashedSeeds.MASK48);
+                                if (matchedExpected || (expectedSeed == null && stopAfterFirst)
+                                        || count >= maxResults) {
+                                    stop.set(true);
+                                    return;
+                                }
+                            }
                         }
                     }
-                    if (ok) {
-                        long count = resultCount.incrementAndGet();
-                        if (count > maxResults) {
-                            stop.set(true);
-                            return;
-                        }
-                        output.add(seed);
-                        if (!listener.onCandidate(seed)) {
-                            stop.set(true);
-                            return;
-                        }
-                        boolean matchedExpected = expectedSeed != null
-                                && seed == (expectedSeed & HashedSeeds.MASK48);
-                        // In verification mode only the expected seed stops the search; a
-                        // different valid candidate in another stripe must not hide it.
-                        if (matchedExpected
-                                || (expectedSeed == null && stopAfterFirst)
-                                || count >= maxResults) {
-                            stop.set(true);
-                            return;
+                    work++;
+                    sub++;
+                    if (sub == workPerLow) {
+                        sub = 0;
+                        lowIndex++;
+                        if (lowIndex < lowCandidates.length) {
+                            prepareLow(lowCandidates[lowIndex], plan, rhoMask, lowState);
                         }
                     }
-                    seed += upperDelta;
+                }
+                flushCounters(localHigh, localChecks, localRejected, highScanned, checks,
+                        progressCounter, rejectedBySlot);
+                localHigh = 0;
+                localChecks = 0;
+                if (cursorState != null) cursorState.set(stripeIndex, work);
+                if (stop.get() || isCancelled(requestToken, sessionToken)) return;
+                long now = System.nanoTime();
+                if (now - lastProgressNanos >= PROGRESS_THROTTLE_NANOS) {
+                    lastProgressNanos = now;
+                    listener.onProgress(progressCounter.get(), totalWork);
                 }
             }
         } catch (Throwable t) {
@@ -503,8 +802,60 @@ public final class LiftingSolver {
             cancelled.set(true);
             stop.set(true);
         } finally {
-            flushCounters(localHigh, localChecks, localRejected,
-                    highScanned, checks, progressCounter, rejectedBySlot);
+            flushCounters(localHigh, localChecks, localRejected, highScanned, checks, progressCounter, rejectedBySlot);
+            if (cursorState != null) {
+                long old = cursorState.get(stripeIndex);
+                if (work > old) cursorState.set(stripeIndex, work);
+            }
+        }
+    }
+
+    /** 周期性保存断点；主线程每隔 200ms 检查一次，每 ≥5s 写一次快照。 */
+    private static void saveCheckpointsPeriodically(Path file, String digest, long totalWork,
+                                                    AtomicLongArray cursors, List<List<Long>> results,
+                                                    ExecutorService executor, List<Future<?>> futures,
+                                                    AtomicBoolean cancelled, AtomicReference<Throwable> failure,
+                                                    SearchListener listener, AtomicLong workCursor,
+                                                    boolean workSteal) throws InterruptedException, ExecutionException {
+        long lastSave = System.nanoTime();
+        boolean running = true;
+        while (running) {
+            running = false;
+            for (Future<?> future : futures) if (!future.isDone()) { running = true; break; }
+            if (executor == null) running = false;
+            long now = System.nanoTime();
+            if (running && now - lastSave >= CHECKPOINT_SAVE_INTERVAL_NANOS) {
+                lastSave = now;
+                List<SearchCheckpoint.Stripe> stripes = new ArrayList<>(cursors.length());
+                for (int i = 0; i < cursors.length(); i++) {
+                    stripes.add(new SearchCheckpoint.Stripe(cursors.get(i), List.copyOf(results.get(i))));
+                }
+                try {
+                    synchronized (SearchCheckpoint.lockFor(file)) {
+                        SearchCheckpoint.save(file, SearchCheckpoint.create(
+                                SearchCheckpoint.KIND_LIFTING, digest, totalWork, stripes));
+                    }
+                } catch (IOException e) {
+                    listener.onCheckpointWarning("断点保存失败：" + e.getMessage());
+                }
+            }
+            if (running) Thread.sleep(200);
+        }
+        for (Future<?> future : futures) future.get();
+        // 无条件保存最终快照：正常完成后由 solveDetailed 外层删除；取消/异常时保留用于续搜。
+        {
+            List<SearchCheckpoint.Stripe> stripes = new ArrayList<>(cursors.length());
+            for (int i = 0; i < cursors.length(); i++) {
+                stripes.add(new SearchCheckpoint.Stripe(cursors.get(i), List.copyOf(results.get(i))));
+            }
+            try {
+                synchronized (SearchCheckpoint.lockFor(file)) {
+                    SearchCheckpoint.save(file, SearchCheckpoint.create(
+                            SearchCheckpoint.KIND_LIFTING, digest, totalWork, stripes));
+                }
+            } catch (IOException e) {
+                listener.onCheckpointWarning("断点保存失败：" + e.getMessage());
+            }
         }
     }
 
@@ -558,7 +909,7 @@ public final class LiftingSolver {
             double selectivity = 0.0;
             double nanosPerCheck = 1.0;
             if (measurable) {
-                JavaRandom scratch = new JavaRandom(0L);
+                ConstraintCheck check = new ConstraintCheck(data);
                 long rejects = 0;
                 long measured = 0;
                 long started = System.nanoTime();
@@ -566,7 +917,7 @@ public final class LiftingSolver {
                     long low = lowCandidates[i % lowCandidates.length];
                     long seed = (sampleUpper(i, 48 - lowBits) << lowBits) | low;
                     measured++;
-                    if (!data.canStart(seed, scratch)) rejects++;
+                    if (!check.matches(seed)) rejects++;
                 }
                 long elapsed = Math.max(1L, System.nanoTime() - started);
                 selectivity = measured == 0 ? 0.0 : (double) rejects / measured;
