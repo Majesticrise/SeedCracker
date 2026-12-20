@@ -57,6 +57,10 @@ final class SeedInversion {
     /**
      * 从 S1 起模拟 x 坐标检查，返回消费完 x 的末状态；x 不等于 target 时返回 -1。
      * 非 2 幂 offset 按 Java 语义循环跳过被拒绝的抽取。
+     *
+     * <p>返回值是“产生被接受 x 抽取值的状态”，与 {@link JavaRandom#internalSeed()} 在
+     * {@code nextInt(offset)} 返回 x 之后的值相同；下一次抽取从 {@code step(返回值)} 开始，
+     * 即 {@link #matchesSecondCoordinate} 内部会先步进一次。
      */
     static long firstCoordinateState(long s1, int offset, int target) {
         long state = s1;

@@ -683,18 +683,21 @@ public final class LiftingSolver {
     }
 
     /**
-     * 扫描扁平工作区间 [start, end)。工作单元 i 解码为 lowIndex = i / M、sub = i % M；
-     * sub 映射到所选约束的接受分支（d1 = D0 + sub*step）或拒绝分支（d1 ∈ 拒绝带）。
+     * 扫描扁平工作区间 [start, end)。每个块（最多 {@link #WORK_STEAL_CHUNK} 个工作项）开头做一次
+     * 64 位除法解出 lowIndex = work / M、sub = work % M，块内只递增 sub（回绕时 lowIndex++ 并重算
+     * r/rho/D0），热循环内没有除法或取模。sub 映射到所选约束的接受分支（d1 = D0 + sub*step）或
+     * 拒绝分支（d1 ∈ 拒绝带）。
      * FIXED 模式每个 stripe 传自己的区间并用 cursorState 记录下一条已提交的工作，WORK_STEAL 传 null。
+     * 包内可见：solveDetailed 之外的测试可以直接驱动同一扫描循环（配合 {@link #plan(List)}）。
      */
-    private static void scanRange(long start, long end, WorkPlan plan, ConstraintCheck[] constraints,
-                                  Long expectedSeed, boolean stopAfterFirst, long maxResults,
-                                  AtomicBoolean requestToken, AtomicBoolean sessionToken,
-                                  AtomicBoolean stop, AtomicBoolean cancelled, AtomicLong highScanned,
-                                  AtomicLong checks, AtomicLong progressCounter,
-                                  AtomicLongArray rejectedBySlot, List<Long> output,
-                                  AtomicReference<Throwable> failure, AtomicLong resultCount,
-                                  SearchListener listener, AtomicLongArray cursorState, int stripeIndex) {
+    static void scanRange(long start, long end, WorkPlan plan, ConstraintCheck[] constraints,
+                          Long expectedSeed, boolean stopAfterFirst, long maxResults,
+                          AtomicBoolean requestToken, AtomicBoolean sessionToken,
+                          AtomicBoolean stop, AtomicBoolean cancelled, AtomicLong highScanned,
+                          AtomicLong checks, AtomicLong progressCounter,
+                          AtomicLongArray rejectedBySlot, List<Long> output,
+                          AtomicReference<Throwable> failure, AtomicLong resultCount,
+                          SearchListener listener, AtomicLongArray cursorState, int stripeIndex) {
         long workPerLow = plan.workPerLowCandidate();
         long totalWork = plan.totalWork();
         long[] lowCandidates = plan.lowCandidates();
@@ -738,6 +741,9 @@ public final class LiftingSolver {
                     }
                     if (d1 >= 0) {
                         long s1 = (d1 << SeedInversion.LOW_STATE_BITS) | r;
+                        // s1 是“产生 d1 的状态”，即 nextInt(offset) 返回 x 之后的 internalSeed()。
+                        // 接受分支 d1 已被接受，x 检查无需再做；拒绝分支从 s1 模拟拒绝链得到同一语义的末状态。
+                        // matchesSecondCoordinate 会先步进一次再读 z，所以这里两种分支都传“产生 x 的状态”。
                         long stateAfterX = acceptedBranch ? s1 : enumCheck.firstCoordinateState(s1);
                         localChecks++;
                         if (stateAfterX < 0 || !enumCheck.matchesSecondCoordinate(stateAfterX)) {

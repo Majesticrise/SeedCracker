@@ -7,6 +7,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -318,6 +321,9 @@ class InverseEnumerationTests {
         assertEquals(18, plan.lowBits());
         assertEquals(1, plan.effectiveMaxK());
         assertEquals(26, plan.step());
+        // 旧算法的工作量 = lowCandidates × 2^(48-lowBits)；5 村庄实测 lowCandidates = 363，
+        // 所以 oldWork = 363 × 2^30 = 389,768,282,112（不是按期望 256 个低位候选算的 2^38）。
+        // 断言用相对口径：新工作量至少是旧工作量的 1/12。
         long oldWork = plan.lowCandidates().length * (1L << (48 - plan.lowBits()));
         assertTrue(plan.totalWork() * 12 <= oldWork,
                 "5 村庄的工作量应至少下降 12 倍，新 " + plan.totalWork() + " 旧 " + oldWork);
@@ -367,6 +373,99 @@ class InverseEnumerationTests {
                 new LiftingSolver.LiftingSearchRequest(obs, VERSION, null, new AtomicBoolean(), 2, false, 100_000));
         assertEquals(expected, new HashSet<>(report.candidates()));
         assertTrue(report.candidates().contains(SEED));
+    }
+
+    @Test
+    void enumerationTieBreakPrefersLargerOffsetAndIsStable() {
+        List<StructureObservation> obs = new ArrayList<>();
+        obs.addAll(observations(StructureKind.IGLOO, SEED, 5));       // offset 24, k=3
+        obs.addAll(observations(StructureKind.OCEAN_RUIN, SEED, 5));  // offset 12, k=2
+        List<StructureData> data = data(obs);
+        assertEquals(LiftingSolver.workPerLowCandidate(data.get(0), 3),
+                LiftingSolver.workPerLowCandidate(data.get(5), 3),
+                "offset 24 与 12 在 e=3 下 M 必须相等（step 都是 24）");
+        LiftingSolver.WorkPlan first = LiftingSolver.plan(data);
+        LiftingSolver.WorkPlan second = LiftingSolver.plan(data);
+        assertEquals(StructureKind.IGLOO, first.enumerationKind(), "M 并列时应取 offset 较大的约束");
+        assertEquals(first.enumerationSlot(), second.enumerationSlot(), "并列规则必须确定");
+        assertEquals(first.step(), second.step());
+        assertEquals(StructureKind.IGLOO, data.get(first.enumerationSlot()).kind);
+        // 选槽位只依赖 M 与 offset，与约束顺序无关：打乱输入顺序后仍选冰屋。
+        List<StructureData> reversed = new ArrayList<>(data);
+        java.util.Collections.reverse(reversed);
+        assertEquals(StructureKind.IGLOO, LiftingSolver.plan(reversed).enumerationKind());
+    }
+
+    @Test
+    void inverseEnumerationHandlesMultipleLowCandidates() {
+        // offset = 131088 = 16 * 8193（k=4，非 2 幂），2^31 mod offset = 32，M = 16384。
+        // 官方 offset 都 <= 32（M 约 9e7），这里用自定义配置把 M 压到 1.6e4 才能快速跑完整扫描。
+        StructureConfig cfg = new StructureConfig(131096, 8, 12345);
+        assertEquals(131088, cfg.offset());
+        assertEquals(4, StructureConfig.lowStageFactorBits(cfg.offset()));
+        List<StructureData> data = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            JavaRandom random = new JavaRandom(0L);
+            random.setRegionSeed(SEED, i, i + 7, cfg.salt);
+            int cx = i * cfg.spacing + random.nextInt(cfg.offset());
+            int cz = (i + 7) * cfg.spacing + random.nextInt(cfg.offset());
+            data.add(new StructureData(new StructureObservation(StructureKind.VILLAGE, cx, cz), cfg));
+        }
+        ConstraintCheck[] checks = checks(data);
+        LiftingSolver.WorkPlan plan = LiftingSolver.plan(data);
+        assertEquals(21, plan.lowBits());
+        assertEquals(4, plan.effectiveMaxK());
+        assertEquals(131088, plan.step());
+        int lowCount = plan.lowCandidates().length;
+        assertTrue(lowCount >= 2 && lowCount <= 256,
+                "低位候选数应在期望值 32 附近，实际 " + lowCount);
+        assertEquals(plan.acceptedBound() + plan.rejectedBound(), plan.workPerLowCandidate());
+        assertEquals((long) lowCount * plan.workPerLowCandidate(), plan.totalWork());
+        assertTrue(plan.workPerLowCandidate() <= 20_000,
+                "M 应约为 16384，实际 " + plan.workPerLowCandidate());
+
+        Set<Long> expected = new HashSet<>();
+        for (long low : plan.lowCandidates()) expected.addAll(bruteForceByD1(data, low));
+        assertEquals(expected, enumerate(plan, checks), "参考枚举必须与独立暴力一致");
+        List<Long> scanned = scanAll(plan, checks);
+        assertEquals(expected, new HashSet<>(scanned), "scanRange 的块解码/回绕必须与独立暴力一致");
+        assertEquals(scanned.size(), new HashSet<>(scanned).size(), "不允许重复候选");
+        assertTrue(scanned.contains(SEED), "真实种子必须被找到");
+    }
+
+    /** 直接驱动 solveDetailed 用的同一扫描循环（区间 [0, totalWork)）。 */
+    private static List<Long> scanAll(LiftingSolver.WorkPlan plan, ConstraintCheck[] checks) {
+        List<Long> out = new ArrayList<>();
+        LiftingSolver.scanRange(0, plan.totalWork(), plan, checks, null, false, 1_000_000L,
+                new AtomicBoolean(), new AtomicBoolean(), new AtomicBoolean(), new AtomicBoolean(),
+                new AtomicLong(), new AtomicLong(), new AtomicLong(), new AtomicLongArray(checks.length),
+                out, new AtomicReference<>(), new AtomicLong(), new SearchListener() {}, null, 0);
+        return out;
+    }
+
+    @Test
+    void stateAfterXIsTheStateThatProducedTheDraw() {
+        int[] offsets = {12, 16, 20, 24, 25, 26, 32};
+        JavaRandom random = new JavaRandom(2024L);
+        for (int offset : offsets) {
+            for (int i = 0; i < 200; i++) {
+                long seed = random.nextLong() & M48;
+                long base = random.nextLong() & M48;
+                JavaRandom jr = new JavaRandom(0L);
+                jr.setSeed(base + seed);
+                int x = jr.nextInt(offset);
+                long afterX = jr.internalSeed();
+                int z = jr.nextInt(offset);
+                long s1 = SeedInversion.firstState(seed, base);
+                long stateAfterX = SeedInversion.firstCoordinateState(s1, offset, x);
+                assertEquals(afterX, stateAfterX, "offset " + offset);
+                assertTrue(SeedInversion.matchesSecondCoordinate(stateAfterX, offset, z));
+                // 状态约定：z 是 afterX 之后的下一次抽取；matchesSecondCoordinate 内部先步进一次。
+                JavaRandom probe = new JavaRandom(0L);
+                probe.setSeedInternal(afterX);
+                assertEquals(z, probe.nextInt(offset), "z 必须从 afterX 的下一次抽取开始");
+            }
+        }
     }
 
     @Test

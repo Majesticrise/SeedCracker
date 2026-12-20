@@ -125,7 +125,13 @@ public final class ConstraintCheck {
         }
     }
 
-    /** 从消费完 x 的末状态继续检查 z 坐标（精确 nextInt 语义，含拒绝带）。 */
+    /**
+     * 从消费完 x 的末状态继续检查 z 坐标（精确 nextInt 语义，含拒绝带）。
+     *
+     * <p>{@code stateAfterX} 是“产生被接受 x 抽取值的状态”，即 {@link JavaRandom#internalSeed()}
+     * 在 {@code nextInt(offset)} 返回 x 之后的值；本方法先步进一次再读取 z，与
+     * {@link SeedInversion#matchesSecondCoordinate} 的约定一致。
+     */
     public boolean matchesSecondCoordinate(long stateAfterX) {
         long state = stateAfterX;
         if (powerOfTwoOffset) {

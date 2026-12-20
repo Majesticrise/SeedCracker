@@ -21,7 +21,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * 对比逆向枚举循环与旧的“高位暴力”循环的每工作项成本（各 2^20 个工作项）。
  * 注意：枚举循环每项只做所选约束的 z 检查，暴力循环每项做一次完整 matches，
- * 所以这里比较的是“每工作项”成本，总收益还要乘上工作量的下降倍数（见 WorkPlan）。
+ * 所以这里比较的是“每工作项”成本（实测两者同量级）；总收益来自工作项数量的下降
+ * （5 村庄约 13×、5 冰屋约 3×、5 废弃传送门约 25×，见 WorkPlan）。
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
